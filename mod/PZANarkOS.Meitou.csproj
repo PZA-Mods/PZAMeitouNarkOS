@@ -1,0 +1,76 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- PZA's NarkOS for Meitou: the code mod (author PZA, GPLv3 or later). Built against Meitou 0.26.2; gameVersion ">=0.20.1" (the post-pass code is reached only where the API exists).
+       The game supplies every Meitou assembly and 0Harmony at run time: they are referenced by path with Private="false" and never copied
+       into git or the output. Override MeitouDir to build against another unpacked Meitou release. -->
+  <PropertyGroup>
+    <!-- 0.20.1's MeitouClient.runtimeconfig.json: tfm net11.0, Microsoft.NETCore.App 11.0.0. The normal build needs a .NET 11 SDK. -->
+    <TargetFramework>net11.0</TargetFramework>
+    <!-- Fallback when only an older SDK is installed (this machine had SDK 10.0.402, 2026-11-15): compile against the .NET 11 framework
+         assemblies that ship inside the Meitou release instead of the SDK's reference pack. The output references System.Runtime 11.0.0.0
+         exactly as a net11.0 build does; only the TargetFramework attribute is left out. Force either way with -p:DcGameFramework=true|false. -->
+    <DcGameFramework Condition="'$(DcGameFramework)' == '' and $([MSBuild]::VersionLessThan('$(NETCoreSdkVersion)', '11.0'))">true</DcGameFramework>
+    <TargetFramework Condition="'$(DcGameFramework)' == 'true'">net10.0</TargetFramework>
+    <AssemblyName>PZANarkOS.Meitou</AssemblyName>
+    <RootNamespace>PZA.NarkOS.Meitou</RootNamespace>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <Version>0.1.0</Version>
+    
+    <Authors>PZA</Authors>
+    <Company>PZA</Company>
+    <Product>PZA's NarkOS for Meitou</Product>
+    <Copyright>PZA, GPLv3 or later</Copyright>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
+    <Deterministic>true</Deterministic>
+    <PathMap>$(MSBuildProjectDirectory)=PZAMeitouNarkOS/mod</PathMap>
+  </PropertyGroup>
+  <!-- Your unpacked Meitou release: pass -p:MeitouDir=..., or set it once in mod\local.props (git-ignored):
+       <Project><PropertyGroup><MeitouDir>C:\path\to\Meitou-0.20.1-win-x64</MeitouDir></PropertyGroup></Project> -->
+  <PropertyGroup>
+    <MoonscriptDir Condition="'$(MoonscriptDir)' == ''">$(MSBuildThisFileDirectory)..\..\MeitouMoonSharp\mod\out\MeitouMoonscript</MoonscriptDir>
+  </PropertyGroup>
+  <Import Project="$(MSBuildThisFileDirectory)local.props" Condition="'$(MeitouDir)' == '' And Exists('$(MSBuildThisFileDirectory)local.props')" />
+
+  <ItemGroup>
+    <Reference Include="MeitouClient"><HintPath>$(MeitouDir)\MeitouClient.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Meitou.Simulation"><HintPath>$(MeitouDir)\Meitou.Simulation.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Meitou.Core"><HintPath>$(MeitouDir)\Meitou.Core.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Meitou.Data"><HintPath>$(MeitouDir)\Meitou.Data.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="0Harmony"><HintPath>$(MeitouDir)\0Harmony.dll</HintPath><Private>false</Private></Reference>
+    <!-- MeitouMoonscript (pza.moonscript, a dependency in meitou.json): its own build, never copied (the game loads the installed one) -->
+    <Reference Include="MeitouMoonscript"><Aliases>moon</Aliases><HintPath>$(MoonscriptDir)\MeitouMoonscript.dll</HintPath><Private>false</Private></Reference>
+  </ItemGroup>
+
+  <PropertyGroup Condition="'$(DcGameFramework)' == 'true'">
+    <DisableImplicitFrameworkReferences>true</DisableImplicitFrameworkReferences>
+    <NoStdLib>true</NoStdLib>
+    <NoCompilerStandardLib>true</NoCompilerStandardLib>
+    <GenerateTargetFrameworkAttribute>false</GenerateTargetFrameworkAttribute>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(DcGameFramework)' == 'true'">
+    <GameFramework Include="$(MeitouDir)\System*.dll;$(MeitouDir)\mscorlib.dll;$(MeitouDir)\netstandard.dll"
+                   Exclude="$(MeitouDir)\*Native*.dll" />
+    <Reference Include="@(GameFramework)"><Private>false</Private></Reference>
+  </ItemGroup>
+
+  <PropertyGroup>
+    <GenerateDependencyFile>false</GenerateDependencyFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Remove="tools\**;out\**;ManagedDoom.Core\**" />
+    <None Remove="tools\**;out\**;ManagedDoom.Core\**" />
+    <ProjectReference Include="ManagedDoom.Core\ManagedDoom.Core.csproj" />
+    <None Include="meitou.json" CopyToOutputDirectory="PreserveNewest" />
+    <!-- PZA's Meitou UI: the shared window library, compiled into this mod from source -->
+    <Compile Include="..\..\PZAMeitouUi\src\*.cs" Link="PzaMeitouUi\%(Filename)%(Extension)" />
+  </ItemGroup>
+
+  <Target Name="CheckMeitouDir" BeforeTargets="ResolveAssemblyReferences">
+    <Error Condition="!Exists('$(MeitouDir)\MeitouClient.dll')"
+           Text="MeitouClient.dll not found in MeitouDir='$(MeitouDir)'. Unpack a Meitou release there or pass -p:MeitouDir=..." />
+  </Target>
+</Project>

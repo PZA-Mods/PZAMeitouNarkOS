@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Managed Doom core engine (GPL-2.0-or-later; Copyright Id Software, Inc. & Nobuaki Tanaka) compiled without Silk/OpenAL/GLFW
+       so PZA's NarkOS can host Doom directly on its CRT with zero external dependencies. -->
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <AssemblyName>ManagedDoom.Core</AssemblyName>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <GenerateDependencyFile>false</GenerateDependencyFile>
+    <Deterministic>true</Deterministic>
+    <NoWarn>CS0168;CS0219;CS0414;CS0649;CS8600;CS8601;CS8602;CS8603;CS8604;CS8618;CS8625;SYSLIB0011</NoWarn>
+  </PropertyGroup>
+  <!-- ManagedDoomSrc: the src folder of a Managed Doom checkout (github.com/sinshu/managed-doom, GPLv2 or later); set it in mod/local.props
+       (git-ignored) or with /p:ManagedDoomSrc=... -->
+  <Import Project="..\local.props" Condition="Exists('..\local.props')" />
+  <ItemGroup>
+    <Compile Include="$(ManagedDoomSrc)\**\*.cs" Exclude="$(ManagedDoomSrc)\Silk\**" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,27 @@
+# PZA's NarkOS: sample Second Empire Relic obelisk (Wavefront OBJ, quads + triangles + UVs)
+v -0.6 -1.0 -0.6
+v  0.6 -1.0 -0.6
+v  0.6 -1.0  0.6
+v -0.6 -1.0  0.6
+v -0.35  0.6 -0.35
+v  0.35  0.6 -0.35
+v  0.35  0.6  0.35
+v -0.35  0.6  0.35
+v  0.0  1.25  0.0
+vt 0.0 0.0
+vt 1.0 0.0
+vt 1.0 1.0
+vt 0.0 1.0
+vt 0.5 1.0
+# Base quad
+f 1/1 2/2 3/3 4/4
+# Tapered shaft (4 quads)
+f 1/1 2/2 6/3 5/4
+f 2/1 3/2 7/3 6/4
+f 3/1 4/2 8/3 7/4
+f 4/1 1/2 5/3 8/4
+# Pyramid apex (4 triangles)
+f 5/1 6/2 9/5
+f 6/1 7/2 9/5
+f 7/1 8/2 9/5
+f 8/1 5/2 9/5

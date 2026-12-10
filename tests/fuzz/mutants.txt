@@ -1,0 +1,249 @@
+# PZA's NarkOS for Meitou: known bugs the fuzz harness must catch (PZAMeitouUi\fuzz\mutate.py). Author: PZA. One block per mutant, verbatim.
+# Header: ID | file from the folder that holds the repos | fuzz targets to run | what it plants
+
+@@ NK-escape | PZAMeitouNarkOS\mod\src\Core\CommandLine.cs | shell.parse | an escaped quote inside quotes loses its character (echo "a \"b\"" gives a b)
+<<<
+                if (c == '\\' && i + 1 < line.Length && (line[i + 1] == '"' || line[i + 1] == '\\'))
+                {
+                    word.Append(line[++i]);
+                }
+===
+                if (c == '\\' && i + 1 < line.Length && (line[i + 1] == '"' || line[i + 1] == '\\'))
+                {
+                    i++;
+                }
+>>>
+
+@@ NK-maxargs | PZAMeitouNarkOS\mod\src\Core\CommandLine.cs | shell.parse | the word cap left out (a line with 200 words runs a program with 200 arguments)
+<<<
+            if (words.Count > MaxArgs + 1) return ParseResult.Fail("err.too-many-args", at);
+===
+>>>
+
+@@ NK-control | PZAMeitouNarkOS\mod\src\Core\CommandLine.cs | shell.parse | control characters let through (a pasted escape code reaches a program)
+<<<
+            if (c < ' ' && c != '\t') return ParseResult.Fail("err.control", i);
+===
+>>>
+
+@@ NK-emptyname | PZAMeitouNarkOS\mod\src\Core\CommandLine.cs | shell.parse | an empty quoted name ("" x) taken as a program (the bug the fuzzer found first)
+<<<
+            if (name.Length == 0) return ParseResult.Fail("err.bad-name", at);
+===
+>>>
+
+@@ NK-pack | PZAMeitouNarkOS\mod\src\Core\Screen.cs | screen.pack | the odd cell packed one bit too low (every second letter on the CRT turns into garbage)
+<<<
+            into[i] = a | (b << 10);
+===
+            into[i] = a | (b << 9);
+>>>
+
+@@ NK-clamp | PZAMeitouNarkOS\mod\src\Core\Screen.cs | screen.pack,shell.run | any code stored as is (a letter outside the font reaches the shader)
+<<<
+        if (code >= Font.First && code <= Font.Last) return code;
+        return '?';
+===
+        return code;
+>>>
+
+@@ NK-hostcap | PZAMeitouNarkOS\mod\src\Core\Shell.cs | shell.run | the machine name's cap left out
+<<<
+            foreach (char c in value ?? "") { if (sb.Length >= MaxHost) break; if (c > ' ' && c <= '~') sb.Append(c); }
+===
+            foreach (char c in value ?? "") { if (c > ' ' && c <= '~') sb.Append(c); }
+>>>
+
+@@ NK-open | PZAMeitouNarkOS\mod\src\Core\Boot.cs | boot.at | the picture's opening not eased to its end (it jumps past 1 and closes again)
+<<<
+        if (t < PostAt) return new Tube(BootPhase.Open, 1, Ease((t - OpenAt) / 0.22), flash, wobble, Ease((t - OpenAt - 0.2) / 0.3), false);
+===
+        if (t < PostAt) return new Tube(BootPhase.Open, 1, (float)((t - OpenAt) / 0.22), flash, wobble, Ease((t - OpenAt - 0.2) / 0.3), false);
+>>>
+
+@@ NK-maxstep | PZAMeitouNarkOS\mod\src\Core\Terminal.cs | terminal.run | a negative frame time let through (the boot runs backwards)
+<<<
+        if (!double.IsFinite(dt) || dt < 0) dt = 0;
+===
+        if (!double.IsFinite(dt)) dt = 0;
+>>>
+
+@@ NK-corecap | PZAMeitouNarkOS\mod\src\Core\Compute.cs | compute | the core cap left out (a store full of cores gives unbounded compute)
+<<<
+    public static long Budget(int cores) => cores <= 0 ? 0 : PerCore * Math.Min(cores, MaxCores);
+===
+    public static long Budget(int cores) => cores <= 0 ? 0 : PerCore * cores;
+>>>
+
+@@ NK-nocore | PZAMeitouNarkOS\mod\src\Core\Compute.cs | compute | a terminal with no AI Core still starts
+<<<
+    public static bool CanBoot(int cores) => cores >= 1;
+===
+    public static bool CanBoot(int cores) => cores >= 0;
+>>>
+
+@@ NK-format | PZAMeitouNarkOS\mod\src\Core\Boot.cs | boot.at | the core line through string.Format (a translated text with a stray brace crashes the boot: the bug the fuzzer found)
+<<<
+T("boot.core.n", "AI CORE: {0} found").Replace("{0}", cores.ToString(System.Globalization.CultureInfo.InvariantCulture))
+===
+string.Format(System.Globalization.CultureInfo.InvariantCulture, T("boot.core.n", "AI CORE: {0} found"), cores)
+>>>
+
+@@ NK-watchclamp | PZAMeitouNarkOS\mod\src\Core\Shell.cs | shell.run | watch's period not clamped (watch 0 reruns a program every frame)
+<<<
+                every = Math.Clamp(every, WatchMin, WatchMax);
+===
+>>>
+
+@@ NK-menurows | PZAMeitouNarkOS\mod\src\Core\Menu.cs | shell.run | a menu page as tall as the screen (the page runs under the prompt: the user's clip)
+<<<
+    public const int PageRows = Screen.Rows - 6;   // status bar, title, footer, answer, prompt, a blank
+===
+    public const int PageRows = Screen.Rows;
+>>>
+
+@@ NK-clickhidden | PZAMeitouNarkOS\mod\src\Core\Click.cs | shell.click | a click runs a hidden program (the maintenance backdoor found by clicking its name)
+<<<
+    bool Clickable(string name) => name.Length > 0 && (IsBuiltIn(name) || _programs.TryGetValue(name, out var p) && !p.Hidden);
+===
+    bool Clickable(string name) => name.Length > 0 && (IsBuiltIn(name) || _programs.TryGetValue(name, out var p));
+>>>
+
+@@ NK-picsize | PZAMeitouNarkOS\mod\src\Core\Picture.cs | picture | the .npic length rule left out (a cut or padded file is read, part of it as garbage)
+<<<
+        if (file.Length != 9 + (w * h + 3) / 4) return null;
+===
+>>>
+
+@@ NK-picpack | PZAMeitouNarkOS\mod\src\Core\Picture.cs | picture | the pack drops a pixel's high bit (every Lit pixel reaches the shader as Off)
+<<<
+                if (i < _px.Length) bits |= (_px[i] & 3) << (2 * j);
+===
+                if (i < _px.Length) bits |= (_px[i] & 1) << (2 * j);
+>>>
+
+@@ NK-picround | PZAMeitouNarkOS\mod\src\Core\Picture.cs | picture | the unpack rounds with + 0.5 (an odd 24-bit value rounds up: a Dim pixel reads Lit; the fuzz found it 2026-12-05)
+<<<
+        int bits = (int)(packed[i / PerFloat] + 0.25f);
+===
+        int bits = (int)(packed[i / PerFloat] + 0.5f);
+>>>
+
+@@ NK-sessionq | PZAMeitouNarkOS\mod\src\Core\Shell.cs | session | q does not leave a session when it is capitals ('Q' goes to the program)
+<<<
+        if (word.Equals("q", StringComparison.OrdinalIgnoreCase) || word.Equals("quit", StringComparison.OrdinalIgnoreCase))
+===
+        if (word.Equals("q", StringComparison.Ordinal) || word.Equals("quit", StringComparison.OrdinalIgnoreCase))
+>>>
+
+@@ NK-sessionpower | PZAMeitouNarkOS\mod\src\Core\Terminal.cs | session | power-off leaves the session open (a game survives the switch-off)
+<<<
+        Shell.CloseSession();   // a game never outlives the switch
+===
+>>>
+
+@@ NK-sessionprompt | PZAMeitouNarkOS\mod\src\Core\Shell.cs | session | the session's prompt is not cut or cleaned (a 200-character prompt with control characters)
+<<<
+        p = new string(p.Where(c => c >= ' ' && c <= '~').Take(MaxSessionPrompt).ToArray());
+===
+        p = p.Length > 0 ? p : "> ";
+>>>
+
+@@ NK-sessionthrow | PZAMeitouNarkOS\mod\src\Core\Shell.cs | session | a session that threw stays open (the next line goes to a broken program)
+<<<
+        if (!Emit(prompt.TrimEnd(' ', '>'), () => session.Input(line)) || session.Done) CloseSession();
+===
+        if (!Emit(prompt.TrimEnd(' ', '>'), () => session.Input(line)) && false || session.Done) CloseSession();
+>>>
+
+@@ NK-sessioncap | PZAMeitouNarkOS\mod\src\Core\Shell.cs | session | no cap on the lines a program prints in one turn (a program prints forever, the shell never gets back)
+<<<
+                if (++n > MaxOutputPerCommand) { Out.Add(T("err.output-cut", "(output cut)"), Ink.Dim); break; }
+                Out.Add(l.Text, l.Ink);
+            }
+            return true;
+===
+                ++n;
+                Out.Add(l.Text, l.Ink);
+            }
+            return true;
+>>>
+
+@@ TR-stock | PZAMeitouNarkOS\mod\programs\trail.lua | trail | a day's food and water are not floored at zero (negative stock)
+<<<
+  S.food = math.max(0, S.food - need)
+  S.water = math.max(0, S.water - thirst)
+===
+  S.food = S.food - need
+  S.water = S.water - thirst
+>>>
+
+@@ TR-hpclamp | PZAMeitouNarkOS\mod\programs\trail.lua | trail | the healing of a day is not clamped to 100
+<<<
+      if d > 0 and m.hp < 100 then m.hp = clamp(m.hp + d, 0, 100)
+===
+      if d > 0 and m.hp < 100 then m.hp = m.hp + d * 40
+>>>
+
+@@ TR-days | PZAMeitouNarkOS\mod\programs\trail.lua | trail | a leg's day counter steps by two (the days left go negative)
+<<<
+      S.left = S.left - 1
+      day_pass()
+      if #S.deaths > 0 then return after_result() end
+      if nalive() == 0 then return game_over() end
+===
+      S.left = S.left - 2
+      day_pass()
+      if #S.deaths > 0 then return after_result() end
+      if nalive() == 0 then return game_over() end
+>>>
+
+@@ TR-bull | PZAMeitouNarkOS\mod\programs\trail.lua | trail | leaving a lame bull takes two bulls
+<<<
+  S.bulls = S.bulls - 1
+  return wait(nil, "YOU LEAVE IT",
+===
+  S.bulls = S.bulls - 2
+  return wait(nil, "YOU LEAVE IT",
+>>>
+
+@@ TR-dead | PZAMeitouNarkOS\mod\programs\trail.lua | trail | a dead member keeps its health (alive and hp disagree)
+<<<
+  m.alive = false
+  m.hp = 0
+  S.deaths[#S.deaths + 1] = { name = m.name, cause = cause }
+===
+  m.alive = false
+  S.deaths[#S.deaths + 1] = { name = m.name, cause = cause }
+>>>
+
+@@ NK-pickstatus | PZAMeitouNarkOS\mod\src\Core\Click.cs | session.click | a number in a status line is an option ("Day 0   Cats 3": the marker rule of three leading spaces left out)
+<<<
+            if (i - lead != 0 && lead < 3) continue;
+===
+>>>
+
+@@ NK-pickenter | PZAMeitouNarkOS\mod\src\Core\Click.cs | session.click | a click on a [Enter] line does not continue (the check for [Enter] is dropped, so the empty pick never happens)
+<<<
+        if (line.Contains("[Enter]", StringComparison.Ordinal)) return "";
+===
+>>>
+
+@@ TR-nosave | PZAMeitouNarkOS\mod\programs\trail.lua | trail | the stop menu does not keep the journey in the game's save (quit and come back: nothing to continue)
+<<<
+  term.save()   -- the game's save keeps the journey from here (state.g is plain data)
+===
+>>>
+
+@@ TR-keepend | PZAMeitouNarkOS\mod\programs\trail.lua | trail | a lost caravan stays in the save (the next 'trail' offers the dead journey)
+<<<
+  state.g = nil          -- no journey to resume; state.graves stays
+  term.save()
+===
+>>>
+
+@@ NK-savecount | PZAMeitouNarkOS\mod\src\Game\NarkSave.cs | save.read | the cap on kept programs left out of Set (a ninth program is kept)
+<<<
+            if (!_data.ContainsKey(name) && _data.Count >= MaxPrograms) return;
+===
+>>>

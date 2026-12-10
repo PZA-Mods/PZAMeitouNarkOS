@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- PZA's NarkOS for Meitou: the fuzz harness (author PZA, GPLv3 or later). Compiles the mod's source with PZA's Meitou UI fuzz kit; never shipped.
+       Run: ..\..\mod\build.ps1 -Fuzz, or ..\..\..\PZAMeitouUi\fuzz\run_fuzz.ps1 -Repo ..\.. ; mutation check: python -I ..\..\..\PZAMeitouUi\fuzz\mutate.py ..\.. -->
+  <Import Project="..\..\..\PZAMeitouUi\fuzz\fuzz.props" />
+  <!-- MoonscriptDir: mod\local.props (git-ignored) when it is there (the mutation check builds a copy elsewhere), else the sibling repo's build -->
+  <Import Project="..\..\mod\local.props" Condition="Exists('..\..\mod\local.props')" />
+  <PropertyGroup>
+    <MoonscriptDir Condition="'$(MoonscriptDir)' == ''">$(MSBuildThisFileDirectory)..\..\..\MeitouMoonSharp\mod\out\MeitouMoonscript</MoonscriptDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\..\mod\src\**\*.cs" Link="mod\%(RecursiveDir)%(Filename)%(Extension)" />
+    <None Include="..\..\mod\programs\trail.lua" Link="programs\trail.lua" CopyToOutputDirectory="PreserveNewest" />
+    <Reference Include="MeitouMoonscript"><Aliases>moon</Aliases><HintPath>$(MoonscriptDir)\MeitouMoonscript.dll</HintPath><Private>true</Private></Reference>
+    <Reference Include="MoonSharp.Interpreter"><HintPath>$(MoonscriptDir)\MoonSharp.Interpreter.dll</HintPath><Private>true</Private></Reference>
+  </ItemGroup>
+</Project>
