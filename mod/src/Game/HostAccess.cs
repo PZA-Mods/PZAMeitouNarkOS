@@ -47,6 +47,20 @@ public static class HostAccess
         return null;
     }
 
+    /// <summary>On a joined player (a ReplicaSession): the shown snapshot's mod extras and the seat's faction. False with a world of its own.</summary>
+    public static bool ReplicaSnapshot(out System.Collections.IEnumerable extras, out int faction)
+    {
+        extras = Array.Empty<object>();
+        faction = -1;
+        if (s_host is null) return false;
+        var session = Get(s_host, "Session");
+        if (session?.GetType().Name != "ReplicaSession") return false;
+        var snapshot = Get(session, "CurrentSnapshot");
+        if (Get(snapshot, "Extras") is System.Collections.IEnumerable list) extras = list;
+        if (Get(Get(snapshot, "Viewer"), "Faction") is int f) faction = f;
+        return true;
+    }
+
     static void Note(string what)
     {
         lock (Missing) if (!Missing.Contains(what) && Missing.Count < 32) { Missing.Add(what); NarkOSMod.Log("host: not found " + what); }

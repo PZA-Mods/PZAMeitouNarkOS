@@ -2,7 +2,7 @@
   // PZA's NarkOS for Meitou (author PZA, GPLv3 or later): an outpost computer on MeitouMoonscript. Schema: MeitouClient docs/modding.md
   // "Discovery", docs/modding-dependencies.md "Manifest". The CRT needs Meitou 0.24.1's post passes; older games get the flat screen.
   "id": "pza.narkos",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "apiVersion": 2,
   "assemblies": ["PZANarkOS.Meitou.dll"],
   "entry": "PZA.NarkOS.Meitou.NarkOSMod",

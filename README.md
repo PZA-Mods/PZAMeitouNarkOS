@@ -1,6 +1,6 @@
 # PZA's NarkOS for Meitou
 
-> **Version 0.1.0 (prototype; INSTALLED 2026-12-05 from 090b087, not yet played)** · Meitou `>=0.20.1` (the CRT needs 0.24.1's post passes; older games get a flat screen) ·
+> **Version 0.1.1 (prototype; multiplayer pass: a joined player's breach rewards and test placement are server-checked)** · Meitou `>=0.20.1` (the CRT needs 0.24.1's post passes; older games get a flat screen) ·
 > needs MeitouMoonscript `>=0.12.0` · mod id `pza.narkos` · not released
 
 | How | What |

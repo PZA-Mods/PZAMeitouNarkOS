@@ -27,4 +27,8 @@
     <Reference Include="PZANarkOS.Meitou"><HintPath>$(ModDll)</HintPath><Private>false</Private></Reference>
     <Reference Include="MeitouMoonscript"><Aliases>moon</Aliases><HintPath>$(MoonscriptDll)</HintPath><Private>false</Private></Reference>
   </ItemGroup>
+  <ItemGroup>
+    <!-- PZA's Meitou UI check kit: PzaCheckInput clicks with the release at the pointer (Meitou 0.27.1-nightly.20261210.2+) -->
+    <Compile Include="..\..\..\..\PZAMeitouUi\check\PzaCheckInput.cs" Link="PzaMeitouUi\PzaCheckInput.cs" />
+  </ItemGroup>
 </Project>

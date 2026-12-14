@@ -16,16 +16,53 @@ using PZA.NarkOS.Core;
 namespace PZA.NarkOS.Meitou;
 
 /// <summary>One finished terminal as the menu and the boot read it.</summary>
-public sealed record TerminalView(string Site, string Name, int Cores, Vector3 Position);
+public sealed record TerminalView(string Site, string Name, int Cores, Vector3 Position, int Faction = -1);
 
 /// <summary>One NarkOS Security Camera snapped to a gate, wall or building light mount (Offline if damaged or unfinished).</summary>
-public sealed record CameraView(string Site, string Name, Vector3 Position, Quaternion Rotation, bool Offline = false);
+public sealed record CameraView(string Site, string Name, Vector3 Position, Quaternion Rotation, bool Offline = false, int Faction = -1);
 
 /// <summary>One player character wearing a NarkOS Wrist Unit in their Belt slot.</summary>
-public sealed record WristWearer(int Slot, string Name, Vector3 Position);
+public sealed record WristWearer(int Slot, string Name, Vector3 Position, int Faction = -1);
 
-public sealed class TerminalSystem(SystemBuildContext build) : ITickSystem
+public sealed class TerminalSystem(SystemBuildContext build) : ITickSystem, ISnapshotSource
 {
+    NetView? _net;                       // what Publish hands out; rebuilt when a scan or the stool changed something
+    PlayerView[] _players = [];
+    SitterView[] _sitters = [];
+
+    /// <summary>The server's view for joined players (NetView.cs); unused by a single player's own game.</summary>
+    public object? Publish(World world) => _net;
+
+    void BuildNet() => _net = new NetView(s_view, s_cameras, [.. BaseControl.Gates], [.. BaseControl.Alerts], s_wristWearers, _players, _sitters)
+        { Breached = LabProbe.Drained() };
+
+    /// <summary>The joined players' commands (NetCommands.cs): the server has already asked NetRules.Allow; they run on the next serial step.</summary>
+    public void Inputs(World world, IReadOnlyList<SimCommand> commands)
+    {
+        foreach (var command in commands)
+        {
+            if (command is NarkBreach breach) Ask((w, t) => t.ServerBreach(w, breach));
+            else if (command is NarkPlace place) Ask((w, t) => t.PlaceForTest(w, place.At, NetRules.SeatOf?.Invoke(w, place)?.Selected ?? [], place.Cores));
+        }
+    }
+
+    /// <summary>Pay a joined player's breach to their own seat: their selection, their faction's characters, their faction's terminal.</summary>
+    void ServerBreach(World world, NarkBreach c)
+    {
+        if (NetRules.SeatOf?.Invoke(world, c) is not { } seat || !NetRules.HasUplink(seat.Faction)) return;
+        if (!LabProbe.TakeBreach(c.LabId, out bool isLab, out string name)) { NarkOSMod.Log($"multiplayer: breach refused (seat {seat.Id}, lab already drained or unknown)"); return; }
+        NarkOSMod.Log($"multiplayer: breach of {name} by seat {seat.Id}");
+        GrantBreachReward(world, isLab, c.TerminalSite, null, seat);
+    }
+
+    /// <summary>A joined player's copy of the server's lists (NetLink).</summary>
+    public static void TakeRemote(TerminalView[] terminals, CameraView[] cameras, WristWearer[] wearers)
+    {
+        s_view = terminals;
+        s_cameras = cameras;
+        s_wristWearers = wearers;
+    }
+
     public const string TerminalRecord = "3-PZANarkOS.mod", CameraRecord = "5-PZANarkOS.mod", WristUnitRecord = "18-PZANarkOS.mod", AiCore = "43392-changes_otto.mod";
     static readonly HashSet<string> s_cameraRecords = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -103,6 +140,7 @@ public sealed class TerminalSystem(SystemBuildContext build) : ITickSystem
         _next = world.Tick + (long)MathF.Max(1, MathF.Round(1 / world.TickSeconds));
         Scan(world);
         BaseControl.Sample(world, _construction, NarkOSMod.Cores);
+        BuildNet();
     }
 
     /// <summary>Every half second: a player character sitting on the casino computer's stool switches it on (once per sitting down); the
@@ -123,6 +161,7 @@ public sealed class TerminalSystem(SystemBuildContext build) : ITickSystem
         if (s_off) return;
         var table = world.Characters;
         var seated = new HashSet<int>();
+        var sitters = new List<SitterView>();
         foreach (var seat in world.Fixtures.SeatSpots)
         {
             if (seat.Record != CasinoStoolRecord) continue;
@@ -131,6 +170,7 @@ public sealed class TerminalSystem(SystemBuildContext build) : ITickSystem
                 if (!table.Next[s].Alive || table.Cold(s) is not { IsPlayer: true } cold) continue;
                 if (s_operateSite!.GetValue(cold) as string != seat.Id || Vector3.DistanceSquared(table.Next[s].Position, seat.Position) > 4f) continue;
                 seated.Add(s);
+                sitters.Add(new SitterView(s, seat.Id, seat.Position, cold.Faction));
                 if (_stoolSitters.Contains(s)) continue;
                 StoolSat++;
                 NarkOSMod.Log($"casino stool: player slot {s} sat at {seat.Id}: the house terminal boots");
@@ -142,8 +182,11 @@ public sealed class TerminalSystem(SystemBuildContext build) : ITickSystem
             NarkOSMod.Log("casino stool: the sitter stood up: the house terminal switches off");
             StoolAsk = Off;
         }
+        bool changed = !_stoolSitters.SetEquals(seated);
         _stoolSitters.Clear();
         _stoolSitters.UnionWith(seated);
+        _sitters = [.. sitters];
+        if (changed) BuildNet();
     }
 
     void Scan(World world)
@@ -158,7 +201,7 @@ public sealed class TerminalSystem(SystemBuildContext build) : ITickSystem
                 bool offline = !site.Complete || site.Destroyed || site.Ruined;
                 string fallback = !string.IsNullOrWhiteSpace(site.Name) ? site.Name : "SECURITY CAM";
                 string cname = !string.IsNullOrWhiteSpace(site.CustomName) ? site.CustomName! : fallback;
-                cams.Add(new CameraView(site.Id, cname, site.Position, site.Rotation, offline));
+                cams.Add(new CameraView(site.Id, cname, site.Position, site.Rotation, offline, site.Owner));
                 continue;
             }
             if (!site.Complete || site.Destroyed || site.Ruined) continue;
@@ -169,7 +212,7 @@ public sealed class TerminalSystem(SystemBuildContext build) : ITickSystem
                     foreach (var item in store.Items)
                         if (item.Record == AiCore) cores += Math.Max(1, item.Quantity);
                 string name = !string.IsNullOrWhiteSpace(site.CustomName) ? site.CustomName! : "outpost";
-                list.Add(new TerminalView(site.Id, name, cores, site.Position));
+                list.Add(new TerminalView(site.Id, name, cores, site.Position, site.Owner));
             }
         }
         s_view = [.. list];
@@ -177,10 +220,13 @@ public sealed class TerminalSystem(SystemBuildContext build) : ITickSystem
 
         // Scan player squad members wearing a NarkOS Wrist Unit in their Belt slot for wireless uplink
         var wearers = new List<WristWearer>();
+        var players = new List<PlayerView>();
         var chars = world.Characters;
         for (int s = 0; s < chars.HighWater; s++)
         {
             if (!chars.Next[s].Alive || chars.Cold(s) is not { IsPlayer: true } cold) continue;
+            players.Add(new PlayerView(s, string.IsNullOrWhiteSpace(cold.Name) ? "operator" : cold.Name, chars.Next[s].Position,
+                cold.Stats?[global::Meitou.Data.Gameplay.Bodies.StatsEnumerated.Science] ?? 0f, cold.Faction));
             var inv = cold.Inventory;
             if (inv is null) continue;
             bool wearing = false;
@@ -193,9 +239,10 @@ public sealed class TerminalSystem(SystemBuildContext build) : ITickSystem
                 }
             }
             if (wearing)
-                wearers.Add(new WristWearer(s, string.IsNullOrWhiteSpace(cold.Name) ? "operator" : cold.Name, chars.Next[s].Position));
+                wearers.Add(new WristWearer(s, string.IsNullOrWhiteSpace(cold.Name) ? "operator" : cold.Name, chars.Next[s].Position, cold.Faction));
         }
         s_wristWearers = [.. wearers];
+        _players = [.. players];
     }
 
     /// <summary>Test (F10 row, headless proof): a finished terminal beside the selected character, with that many AI Cores in its store.</summary>
@@ -221,7 +268,7 @@ public sealed class TerminalSystem(SystemBuildContext build) : ITickSystem
 
     /// <summary>Deposit breach loot (AI Core ONLY for Ruined/Ancient Labs; Ancient Science Book for other ruins) into the active
     /// operator's or squad's inventory first (so a full 8-core terminal never swallows it), falling back to terminal storage only if free.</summary>
-    public bool GrantBreachReward(World world, bool isRuinedLab, string? terminalSiteId, Action<string>? report = null)
+    public bool GrantBreachReward(World world, bool isRuinedLab, string? terminalSiteId, Action<string>? report = null, SeatInfo? seat = null)
     {
         string? record = isRuinedLab ? AiCore : _ancientBookRecord;
         string label = isRuinedLab ? "AI Core" : "Ancient Science Book";
@@ -233,14 +280,17 @@ public sealed class TerminalSystem(SystemBuildContext build) : ITickSystem
         var item = _items.Create(record, 1);
         if (item is null) return false;
 
-        // 1. Try selected player character(s) first
+        // 1. Try selected player character(s) first (a joined player's: the server's record of that seat's selection)
         var chars = world.Characters;
         try
         {
-            foreach (var sel in PZA.MeitouUi.PzaUi.SelectedCharacters())
+            var selected = new List<int>();
+            if (seat is null) selected.AddRange(PZA.MeitouUi.PzaUi.SelectedCharacters().Select(s => s.Slot));
+            else foreach (var id in seat.Selected) if (chars.TryResolveNext(id, out int slot)) selected.Add(slot);
+            foreach (int sel in selected)
             {
-                if (sel.Slot >= 0 && sel.Slot < chars.HighWater && chars.Next[sel.Slot].Alive
-                    && chars.Cold(sel.Slot) is { IsPlayer: true, Inventory: { } inv } cold && inv.Add(item))
+                if (sel >= 0 && sel < chars.HighWater && chars.Next[sel].Alive
+                    && chars.Cold(sel) is { IsPlayer: true, Inventory: { } inv } cold && (seat is null || cold.Faction == seat.Faction) && inv.Add(item))
                 {
                     string who = string.IsNullOrWhiteSpace(cold.Name) ? "operator" : cold.Name;
                     NarkOSMod.Log($"terminal: breach delivered 1x {label} to '{who}'");
@@ -255,6 +305,7 @@ public sealed class TerminalSystem(SystemBuildContext build) : ITickSystem
         for (int s = 0; s < chars.HighWater; s++)
         {
             if (!chars.Next[s].Alive || chars.Cold(s) is not { IsPlayer: true, Inventory: { } inv } cold) continue;
+            if (seat is not null && cold.Faction != seat.Faction) continue;
             if (inv.Add(item))
             {
                 string who = string.IsNullOrWhiteSpace(cold.Name) ? "squad member" : cold.Name;
@@ -265,7 +316,8 @@ public sealed class TerminalSystem(SystemBuildContext build) : ITickSystem
         }
 
         // 3. Last resort: active terminal storage (only if it has room)
-        var targetId = terminalSiteId ?? s_view.FirstOrDefault()?.Site;
+        var targetId = seat is null ? terminalSiteId ?? s_view.FirstOrDefault()?.Site
+            : (s_view.FirstOrDefault(t => t.Faction == seat.Faction && t.Site == terminalSiteId) ?? s_view.FirstOrDefault(t => t.Faction == seat.Faction))?.Site;
         if (!string.IsNullOrEmpty(targetId) && world.Machines.Find(targetId)?.Storage is { } store && store.Add(item))
         {
             NarkOSMod.Log($"terminal: breach deposited 1x {label} into terminal '{targetId}'");

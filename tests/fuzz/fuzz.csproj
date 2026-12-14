@@ -10,6 +10,8 @@
   <ItemGroup>
     <Compile Include="..\..\mod\src\**\*.cs" Link="mod\%(RecursiveDir)%(Filename)%(Extension)" />
     <None Include="..\..\mod\programs\trail.lua" Link="programs\trail.lua" CopyToOutputDirectory="PreserveNewest" />
+    <!-- DoomSession.cs needs the Doom engine: the mod build's own DLL (build.ps1 builds it before the fuzz) -->
+    <Reference Include="ManagedDoom.Core"><HintPath>..\..\mod\ManagedDoom.Core\bin\Release\net11.0\ManagedDoom.Core.dll</HintPath><Private>true</Private></Reference>
     <Reference Include="MeitouMoonscript"><Aliases>moon</Aliases><HintPath>$(MoonscriptDir)\MeitouMoonscript.dll</HintPath><Private>true</Private></Reference>
     <Reference Include="MoonSharp.Interpreter"><HintPath>$(MoonscriptDir)\MoonSharp.Interpreter.dll</HintPath><Private>true</Private></Reference>
   </ItemGroup>

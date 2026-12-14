@@ -201,8 +201,8 @@ public sealed class ProgramRunner(IScriptHost host, string folder, Action<string
     public static IEnumerable<ShellProgram> Backdoors(Func<bool> jailbroken, Action<Menu>? openMenu = null)
     {
         IEnumerable<Line> Locked() => [new Line(Strings.Core("maint.locked", "MAINTENANCE LOCKED. Report this attempt to the Inquisition."), Ink.Inverse)];
-        yield return new ShellProgram("maint", "", args => !jailbroken() ? Locked() : args.Count == 0 && openMenu is not null && HostAccess.HasHost ? OpenMaint(openMenu) : Maint(args)) { Hidden = true };
-        yield return new ShellProgram("con", "", args => jailbroken() ? Con(args) : Locked()) { Hidden = true };
+        yield return new ShellProgram("maint", "", args => !jailbroken() ? Locked() : NetLink.Remote ? [new(NetLink.NotAvailable, Ink.Inverse)] : args.Count == 0 && openMenu is not null && HostAccess.HasHost ? OpenMaint(openMenu) : Maint(args)) { Hidden = true };
+        yield return new ShellProgram("con", "", args => !jailbroken() ? Locked() : NetLink.Remote ? [new(NetLink.NotAvailable, Ink.Inverse)] : Con(args)) { Hidden = true };
     }
 
     /// <summary>maint alone: the debug menu as a paged menu in the shell (pick a row by its number; Menu.cs).</summary>

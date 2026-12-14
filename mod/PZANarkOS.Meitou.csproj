@@ -15,7 +15,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <LangVersion>latest</LangVersion>
-    <Version>0.1.0</Version>
+    <Version>0.1.1</Version>
     
     <Authors>PZA</Authors>
     <Company>PZA</Company>
@@ -61,8 +61,8 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <Compile Remove="tools\**;out\**;ManagedDoom.Core\**" />
-    <None Remove="tools\**;out\**;ManagedDoom.Core\**" />
+    <Compile Remove="tools\**;out\**;ManagedDoom.Core\**;net\**" />
+    <None Remove="tools\**;out\**;ManagedDoom.Core\**;net\**" />
     <ProjectReference Include="ManagedDoom.Core\ManagedDoom.Core.csproj" />
     <None Include="meitou.json" CopyToOutputDirectory="PreserveNewest" />
     <!-- PZA's Meitou UI: the shared window library, compiled into this mod from source -->

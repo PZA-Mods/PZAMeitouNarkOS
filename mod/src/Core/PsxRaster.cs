@@ -288,6 +288,19 @@ public sealed class PsxRaster
         return count;
     }
 
+    /// <summary>Where a world point lands on the current frame (pixels), and its distance along the view; false when it is behind the camera. For labels and icons drawn over the picture.</summary>
+    public bool ProjectPoint(Vector3 world, out float sx, out float sy, out float depth)
+    {
+        var v = ToView(world);
+        depth = v.Z;
+        sx = sy = 0f;
+        if (v.Z < NearZ) return false;
+        float invZ = _focal / v.Z;
+        sx = _w * 0.5f + v.X * invZ;
+        sy = _h * 0.5f - v.Y * invZ;
+        return true;
+    }
+
     Vector2 Project(Vector3 v)
     {
         float invZ = _focal / v.Z;

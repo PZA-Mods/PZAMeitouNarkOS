@@ -19,25 +19,53 @@ public static class LabProbe
     static Dictionary<string, int> s_liveCounts = new(StringComparer.Ordinal);
     static OperatorSnapshot s_operator = new("Unknown", 0f, 0f, 0f);
     static Vector3? s_terminalPos;
+    static (string Name, Vector3 Pos)? s_hero;
+    static TopoBeacon[] s_mapSites = [];
+    static Vector2[][] s_roads = [];
+    static Vector3[] s_players = [];
     static string? s_terminalSiteId;
     static long s_nextSample;
     static bool s_loadedFromSave;
 
     public static int SiteCount => s_sites.Length;
+    /// <summary>The selected player character (else the best-skilled one) and where they stand, refreshed about once a game second. For the map.</summary>
+    /// <summary>Every named place of the world the map draws (towns, villages, outposts, ruins, forts, nests), read once at Initialize.</summary>
+    public static IReadOnlyList<TopoBeacon> MapSites => s_mapSites;
+    /// <summary>The game's own road routes between neighbouring settlements (X/Z points), worked out once at Initialize.</summary>
+    public static IReadOnlyList<Vector2[]> MapRoads => s_roads;
+    /// <summary>Where each of the player's characters stands (refreshed about once a game second).</summary>
+    public static IReadOnlyList<Vector3> Players { get { lock (s_lock) return s_players; } }
+
+    static TopoKind? MapKind(TownType t) => t switch
+    {
+        TownType.Town => TopoKind.Town,
+        TownType.Village => TopoKind.Village,
+        TownType.Outpost => TopoKind.Outpost,
+        TownType.Ruins => TopoKind.Ruins,
+        TownType.Nest or TownType.NestMarker => TopoKind.Nest,
+        TownType.Military or TownType.Prison or TownType.SlaveCamp => TopoKind.Fort,
+        TownType.PointOfInterest => TopoKind.Poi,
+        _ => null,
+    };
+
+    public static (string Name, Vector3 Pos)? Hero { get { lock (s_lock) return s_hero; } }
     public static Vector2? AnchorXz { get { lock (s_lock) return s_terminalPos is { } tp ? new Vector2(tp.X, tp.Z) : (s_operator.Name != "Unknown" ? new Vector2(s_operator.X, s_operator.Z) : null); } }
 
     /// <summary>Collect all placed Ruins / Ancient Labs from the merged game population data.</summary>
     public static void Init(ModContext context, Action<string> log)
     {
         var list = new List<LabSite>();
+        var mapSites = new List<TopoBeacon>();
         try
         {
             foreach (var site in context.Population.Sites)
             {
                 var town = site.Town;
-                if (town.Type != TownType.Ruins) continue;
                 string name = town.ShownName();
                 if (string.IsNullOrWhiteSpace(name)) name = town.Name;
+                if (MapKind(town.Type) is { } mk)
+                    mapSites.Add(new TopoBeacon(string.IsNullOrWhiteSpace(name) ? "" : name, new Vector2(site.Position.X, site.Position.Z), mk));
+                if (town.Type != TownType.Ruins) continue;
                 if (string.IsNullOrWhiteSpace(name)) continue;
                 int guards = EstimateGuards(context, town);
                 list.Add(new LabSite(town.Id, name, site.Position.X, site.Position.Z, LabScanner.DifficultyFor(name), guards));
@@ -48,7 +76,37 @@ public static class LabProbe
             log("labs: failed to read Population.Sites (" + e.GetType().Name + ")");
         }
         s_sites = list.ToArray();
+        s_mapSites = mapSites.ToArray();
+        try { s_roads = BuildRoads(context, mapSites, log); }
+        catch (Exception e) when (e is not OutOfMemoryException) { log("map: roads failed (" + e.GetType().Name + ")"); }
+        log($"map: {s_mapSites.Length} places indexed for the holographic map, {s_roads.Length} road routes");
         log($"labs: {s_sites.Length} ruin/lab sites indexed for scan/ping/probe");
+    }
+
+    /// <summary>The game's road route (RoadNetwork.Route at full road preference) from each settlement to its nearest few, once per pair; trips under the game's walk-straight limit have none.</summary>
+    static Vector2[][] BuildRoads(ModContext context, List<TopoBeacon> places, Action<string> log)
+    {
+        var net = context.Population.Roads;
+        if (net is null) return [];
+        var hubs = places.Where(b => b.Kind is TopoKind.Town or TopoKind.Village or TopoKind.Outpost or TopoKind.Fort).ToArray();
+        var done = new HashSet<(int, int)>();
+        var roads = new List<Vector2[]>();
+        long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+        for (int i = 0; i < hubs.Length && roads.Count < 1500; i++)
+        {
+            if (System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalSeconds > 4) { log("map: road routing stopped at its time cap"); break; }
+            foreach (int j in Enumerable.Range(0, hubs.Length).Where(j => j != i)
+                         .OrderBy(j => Vector2.DistanceSquared(hubs[i].WorldXz, hubs[j].WorldXz)).Take(4))
+            {
+                if (!done.Add((Math.Min(i, j), Math.Max(i, j)))) continue;
+                if (Vector2.Distance(hubs[i].WorldXz, hubs[j].WorldXz) <= global::Meitou.Simulation.Towns.RoadNetwork.MinTrip) continue;
+                if (net.Route(hubs[i].WorldXz, hubs[j].WorldXz, 1f) is not { Count: > 0 } via) continue;
+                var line = new Vector2[via.Count + 2];
+                line[0] = hubs[i].WorldXz; via.CopyTo(line, 1); line[^1] = hubs[j].WorldXz;
+                roads.Add(line);
+            }
+        }
+        return roads.ToArray();
     }
 
     /// <summary>Estimate interior guard count from merged FCS resident squads (automatically includes modded lab overhauls).</summary>
@@ -107,6 +165,70 @@ public static class LabProbe
         }
     }
 
+    /// <summary>A joined player's characters, from the server's view: the map's squad and centre, and the scanner's operator (the selected
+    /// character, else the best scientist), as SampleWorld does with a world of its own.</summary>
+    public static void TakeRemote(PlayerView[] players)
+    {
+        var selected = new HashSet<int>();
+        try { foreach (var id in PzaUi.SelectedCharacters()) selected.Add(id.Slot); }
+        catch (Exception e) when (e is not OutOfMemoryException) { }
+        var best = players.OrderByDescending(p => selected.Contains(p.Slot)).ThenByDescending(p => p.Science).FirstOrDefault();
+        lock (s_lock)
+        {
+            s_players = [.. players.Select(p => p.Position)];
+            if (best is null) { s_hero = null; return; }
+            s_hero = (best.Name, best.Position);
+            var origin = s_terminalPos ?? best.Position;
+            s_operator = new OperatorSnapshot(best.Name, best.Science, origin.X, origin.Z);
+        }
+    }
+
+    // ---------------------------------------------------------------- multiplayer: the server pays a breach once per lab per world
+
+    /// <summary>A known lab that is neither drained nor locked out.</summary>
+    public static bool CanBreach(string labId)
+    {
+        lock (s_lock)
+        {
+            EnsureSaveLoaded();
+            return s_sites.Any(x => x.Id == labId) && s_scanner.StatusOf(labId) is not (LabStatus.Hacked or LabStatus.LockedOut);
+        }
+    }
+
+    /// <summary>Mark a lab drained on the server (saved with the game); false if it already was. isLab chooses the reward.</summary>
+    public static bool TakeBreach(string labId, out bool isLab, out string name)
+    {
+        lock (s_lock)
+        {
+            isLab = false;
+            name = "";
+            if (!CanBreach(labId)) return false;
+            name = s_sites.First(x => x.Id == labId).Name;
+            isLab = IsLabName(name);
+            s_scanner.CompleteHack(labId, true);
+            NarkSave.Current.Set(LabScanner.SaveKey, s_scanner.SaveBytes());
+            return true;
+        }
+    }
+
+    public static string[] Drained() { lock (s_lock) { EnsureSaveLoaded(); return [.. s_scanner.Drained.Order(StringComparer.Ordinal)]; } }
+
+    /// <summary>A joined player's scanner learns what the world already drained.</summary>
+    public static void MarkBreached(string[] labIds)
+    {
+        lock (s_lock)
+        {
+            EnsureSaveLoaded();
+            foreach (var id in labIds)
+                if (s_scanner.StatusOf(id) != LabStatus.Hacked) s_scanner.CompleteHack(id, true);
+        }
+    }
+
+    /// <summary>The first lab that can still be breached (the headless test's way to send one).</summary>
+    public static string? FirstOpenLab() => s_sites.FirstOrDefault(x => CanBreach(x.Id))?.Id;
+
+    static bool IsLabName(string name) => name.Contains("lab", StringComparison.OrdinalIgnoreCase);
+
     /// <summary>Every ~1 game second on ClockSystem.SlowWorld: snapshot the operator's Science skill and position.</summary>
     public static void SampleWorld(World world)
     {
@@ -121,10 +243,12 @@ public static class LabProbe
             float bestSci = -1f;
             Vector3 bestPos = Vector3.Zero;
             bool foundSelected = false;
+            var players = new List<Vector3>();
 
             for (int s = 0; s < table.HighWater; s++)
             {
                 if (!table.Next[s].Alive || table.Cold(s) is not { IsPlayer: true } cold) continue;
+                players.Add(table.Next[s].Position);
                 bool isSel = selected.Contains(table.IdOf(s));
                 if (foundSelected && !isSel) continue;
                 float sci = cold.Stats?[StatsEnumerated.Science] ?? 0f;
@@ -136,6 +260,8 @@ public static class LabProbe
                     bestPos = table.Next[s].Position;
                 }
             }
+
+            lock (s_lock) s_players = players.ToArray();
 
             // Also count live non-player entities inside loaded ruin sites (takes precedence over template estimate when loaded)
             var live = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -160,6 +286,7 @@ public static class LabProbe
             {
                 lock (s_lock)
                 {
+                    s_hero = (bestName, bestPos);
                     var origin = s_terminalPos ?? bestPos;
                     s_operator = new OperatorSnapshot(bestName, bestSci, origin.X, origin.Z);
                 }
@@ -245,11 +372,12 @@ public static class LabProbe
             }
             if (ok)
             {
-                bool isLab = site.Name.Contains("lab", StringComparison.OrdinalIgnoreCase);
+                bool isLab = IsLabName(site.Name);
                 shell.Out.Add(isLab
                     ? $"BREACH COMPLETE: {site.Name} — AI CORE DATA EXTRACTED!"
                     : $"BREACH COMPLETE: {site.Name} — ARCHIVE RESEARCH EXTRACTED!", Ink.Bright);
-                if (NarkOSMod.HasTerminalApi())
+                if (NetLink.Remote) shell.Out.Add(NarkOSMod.SendBreach(site.Id, termSite ?? ""), Ink.Bright);
+                else if (NarkOSMod.HasTerminalApi())
                 {
                     TerminalSystem.Ask((w, t) => t.GrantBreachReward(w, isLab, termSite, msg => shell.Out.Add(msg, Ink.Bright)));
                 }

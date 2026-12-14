@@ -6,6 +6,8 @@
 #                          inside the Meitou release; it never starts the game.
 #   .\build.ps1 -Fuzz      also run the fuzz harness (tests\fuzz); -Check runs it too
 #   -MeitouDir <dir>       the unpacked Meitou release the mod is built against (default: MeitouDir in mod\local.props, git-ignored)
+#   -NetMeitouDir <dir>    the Meitou with multiplayer that PZANarkOS.Net.dll is built against (or NetMeitouDir in local.props; 0.27.1-nightly.20261213.3 or newer)
+#   -MoonscriptDir <dir>   the MeitouMoonscript build the -Check runs with (default: the sibling repo's mod\out; use one built for the Meitou checked)
 #   -RunOn <dir>           run the -Check on ANOTHER Meitou release's runtime and assemblies
 #
 # It installs nothing. out\ is git-ignored. Needs MeitouMoonscript's own build (..\..\MeitouMoonSharp\mod\out\MeitouMoonscript, or -p:MoonscriptDir).
@@ -13,7 +15,9 @@ param(
     [switch]$Check,
     [switch]$Fuzz,
     [string]$MeitouDir = "",
-    [string]$RunOn = ""
+    [string]$RunOn = "",
+    [string]$NetMeitouDir = "",
+    [string]$MoonscriptDir = ""
 )
 $ErrorActionPreference = "Stop"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -48,6 +52,16 @@ if (Test-Path (Join-Path $here "lang")) {
     Copy-Item (Join-Path $here "lang\meitou.*.txt") (Join-Path $stage "lang") -Force -ErrorAction SilentlyContinue
 }
 
+# multiplayer: PZANarkOS.Net.dll (mod\net), built against a Meitou with the networked mod API; at the folder root, not in meitou.json
+$netDir = $NetMeitouDir
+$props = Join-Path $here "local.props"
+if ($netDir -eq "" -and (Test-Path $props)) { $netDir = [string]([xml](Get-Content $props -Raw)).Project.PropertyGroup.NetMeitouDir }
+if ($netDir -eq "") { throw "PZANarkOS.Net.dll needs a Meitou with the networked mod API: pass -NetMeitouDir or set NetMeitouDir in mod\local.props" }
+$netDir = [System.IO.Path]::GetFullPath($netDir)
+& dotnet build (Join-Path $here "net\PZANarkOS.Net.csproj") -c Release -nologo "-p:MeitouDir=$netDir" "-p:ModDll=$(Join-Path $stage 'PZANarkOS.Meitou.dll')"
+if ($LASTEXITCODE -ne 0) { throw "net DLL build failed ($LASTEXITCODE)" }
+Copy-Item (Join-Path $here "net\bin\Release\net11.0\PZANarkOS.Net.dll") $stage -Force
+
 # the data mod: PZANarkOS.mod, written by the workspace kmod tool ("kmod narkos <gamedata.base> <rebirth.mod> <out>") and committed: the
 # buildable terminal, its part and material, the Old-World Computing research. Its files sit in meshes\ (tools\art\make_terminal.py).
 Copy-Item (Join-Path $here "PZANarkOS.mod") $stage -Force
@@ -67,7 +81,8 @@ if ($Check) {
         Set-Content -Path $stamp -Value $runDir -Encoding ascii
     }
     $stagedDll = Join-Path $stage "PZANarkOS.Meitou.dll"
-    $moonDll = [System.IO.Path]::GetFullPath((Join-Path $here "..\..\MeitouMoonSharp\mod\out\MeitouMoonscript\MeitouMoonscript.dll"))
+    $moonFolder = if ($MoonscriptDir -ne "") { $MoonscriptDir } else { Join-Path $here "..\..\MeitouMoonSharp\mod\out\MeitouMoonscript" }
+    $moonDll = [System.IO.Path]::GetFullPath((Join-Path $moonFolder "MeitouMoonscript.dll"))
     Copy-Item $moonDll $rt -Force
     Copy-Item (Join-Path (Split-Path $moonDll) "MoonSharp.Interpreter.dll") $rt -Force
     & dotnet build (Join-Path $here "tools\check\check.csproj") -c Release -nologo "-p:MeitouDir=$runDir" "-p:ModDll=$stagedDll" "-p:MoonscriptDll=$moonDll" -o (Join-Path $here "out\checkbin")

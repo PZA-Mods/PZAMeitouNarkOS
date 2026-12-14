@@ -26,6 +26,8 @@ public sealed class LabScanner
 
     public LabStatus StatusOf(string id) => _state.TryGetValue(id, out var st) ? st : LabStatus.Unknown;
     public bool IsProbed(string id) => _probed.Contains(id);
+    /// <summary>The labs already breached and drained.</summary>
+    public IEnumerable<string> Drained => _state.Where(s => s.Value == LabStatus.Hacked).Select(s => s.Key);
 
     public void Clear()
     {

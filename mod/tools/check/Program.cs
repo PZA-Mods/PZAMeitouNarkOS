@@ -40,6 +40,9 @@ static class P
         TrailCheck(dir);
         Typing();
         Psx3DCheck(dir);
+        NetViewCheck();
+        StrikeCheck();
+        StrikePasteCheck();
         UltimaCheck(dir);
         Console.WriteLine(s_bad == 0 ? "RESULT: PASS" : $"RESULT: FAIL ({s_bad})");
         return s_bad == 0 ? 0 : 1;
@@ -696,17 +699,17 @@ end
         host.Blur();
         Frames(2);
         Expect(!host.HasKeyboardFocus, "clicking away gives the keyboard back to the game");
-        host.PointerDown(Mid(Ctl("edIn"))); host.PointerUp(); Frames(2);
+        PZA.MeitouUi.PzaCheckInput.Click(host, Mid(Ctl("edIn"))); Frames(2);
         Expect(host.HasKeyboardFocus && host.Focus is { Screen: KeysWindow.Id, Widget: "edIn" }, "a click on the screen gives the terminal the keyboard again");
         foreach (char ch in "help") host.TextInput(ch);
         Frames(1);
         Expect(PromptRow().Contains("$ help"), "typing after the click lands on the prompt again");
-        host.PointerDown(Mid(Ctl("btnPower"))); host.PointerUp(); Frames(1);
+        PZA.MeitouUi.PzaCheckInput.Click(host, Mid(Ctl("btnPower"))); Frames(1);
         Expect(term.Power is Power.ShuttingDown or Power.Off, $"the bezel's LED is POWER: the terminal switches off ({term.Power})");
         Frames(30);
         Expect(term.Power == Power.Off, "the picture collapses and the terminal is off");
         term.PowerOn(); KeysWindow.Open(); KeysWindow.WantFocus(); Frames(3);
-        host.PointerDown(Mid(Ctl("btnSkip"))); host.PointerUp(); Frames(2);
+        PZA.MeitouUi.PzaCheckInput.Click(host, Mid(Ctl("btnSkip"))); Frames(2);
         Expect(term.Power == Power.On, "the bezel's first knob is SKIP: the boot jumps to the prompt");
         Expect(host.GetOffset(KeysWindow.Id) == System.Numerics.Vector2.Zero,
             "the input layer sits at 0,0 although a keyboard place is saved (the 2026-12-05 game opened it at 1421,-432: Enter and the LED missed)");
@@ -733,7 +736,7 @@ end
         bool ClickAt((int Col, int Row)? cell)
         {
             if (cell is not { } c || PixelOf(c.Col, c.Row) is not { } px) return false;
-            host.PointerDown(px); host.PointerUp(); Frames(2);
+            PZA.MeitouUi.PzaCheckInput.Click(host, px); Frames(2);
             return true;
         }
         foreach (char ch in "help") host.TextInput(ch);
@@ -752,7 +755,7 @@ end
         Expect(ClickAt(quit) && shell.ActiveMenu is null, "a click on the footer's q leaves the menu");
         ranBefore = MouseOnCrt.Ran;
         Expect(ClickAt((0, 0)) || MouseOnCrt.Ran == ranBefore, "a click on the status bar runs nothing");
-        host.PointerDown(Mid(Ctl("btnPower"))); host.PointerUp(); Frames(1);
+        PZA.MeitouUi.PzaCheckInput.Click(host, Mid(Ctl("btnPower"))); Frames(1);
         Expect(term.Power is Power.ShuttingDown or Power.Off, "the bezel's LED still switches it off after the clicks");
     }
 
@@ -956,6 +959,131 @@ end
         Expect(ss.Text().Contains("line 40") && scrollShell.Out.Offset == 0, "Scrollback: scrolling down returns cleanly to bottom");
     }
 
+    // multiplayer: the view a server sends joined players survives the wire, and a clan only sees its own
+    static void NetViewCheck()
+    {
+        var view = new PZA.NarkOS.Meitou.NetView(
+            [new("s1", "outpost", 3, new System.Numerics.Vector3(1, 2, 3), 7), new("s2", "rival", 1, default, 9)],
+            [new("c1", "gate cam", new System.Numerics.Vector3(4, 5, 6), System.Numerics.Quaternion.Identity, true, 7)],
+            [new("g1", "Gate", true, false, default, System.Numerics.Quaternion.Identity, true, 7)],
+            [new("outpost", "NE", 12.5f, 4, 7), new("local", "S", 3f, 3)],
+            [new(5, "Beep", new System.Numerics.Vector3(7, 8, 9), 7)],
+            [new(5, "Beep", new System.Numerics.Vector3(7, 8, 9), 40f, 7), new(6, "Other", default, 1f, 9)],
+            [new(5, "seat-1", default, 7)]) { Breached = ["lab-a", "lab-b"] };
+        var ms = new MemoryStream();
+        using (var w = new BinaryWriter(ms, System.Text.Encoding.UTF8, true)) view.Write(w);
+        ms.Position = 0;
+        var back = PZA.NarkOS.Meitou.NetView.Read(new BinaryReader(ms));
+        Expect(ms.Position == ms.Length && back.Terminals.SequenceEqual(view.Terminals) && back.Cameras.SequenceEqual(view.Cameras)
+               && back.Gates.SequenceEqual(view.Gates) && back.Alerts.SequenceEqual(view.Alerts) && back.Wearers.SequenceEqual(view.Wearers)
+               && back.Players.SequenceEqual(view.Players) && back.Sitters.SequenceEqual(view.Sitters) && back.Breached.SequenceEqual(view.Breached)
+               && back.For(7).Breached.Length == 2, "multiplayer: the server's view comes off the wire as it went on");
+        var mine = back.For(7);
+        Expect(mine.Terminals.Length == 1 && mine.Players.Length == 1 && mine.Alerts.Length == 2 && back.For(9).Cameras.Length == 0,
+            "multiplayer: a faction sees only its own terminals, cameras and characters");
+        bool refused = false;
+        try { PZA.NarkOS.Meitou.NetView.Read(new BinaryReader(new MemoryStream([1, 255, 255, 255, 127]))); }
+        catch (InvalidDataException) { refused = true; }
+        Expect(refused, "multiplayer: an absurd row count is refused");
+
+        static T Wire<T>(Action<BinaryWriter> write, Func<BinaryReader, T> read)
+        {
+            var bytes = new MemoryStream();
+            using (var w = new BinaryWriter(bytes, System.Text.Encoding.UTF8, true)) write(w);
+            bytes.Position = 0;
+            return read(new BinaryReader(bytes));
+        }
+        static bool Refused(Action a) { try { a(); return false; } catch (InvalidDataException) { return true; } }
+        var breach = new PZA.NarkOS.Meitou.NarkBreach("lab-a", "site-1") { Tick = 42 };
+        var place = new PZA.NarkOS.Meitou.NarkPlace(new System.Numerics.Vector3(1, 2, 3), 2) { Tick = 43 };
+        Expect(Wire(breach.Write, r => PZA.NarkOS.Meitou.NarkBreach.Read(r, 42)) == breach && Wire(place.Write, r => PZA.NarkOS.Meitou.NarkPlace.Read(r, 43)) == place,
+            "multiplayer: the breach and placement commands come off the wire as they went on");
+        Expect(Refused(() => Wire(new PZA.NarkOS.Meitou.NarkBreach("", "x") { Tick = 0 }.Write, r => PZA.NarkOS.Meitou.NarkBreach.Read(r, 0)))
+               && Refused(() => Wire((place with { Cores = 99 }).Write, r => PZA.NarkOS.Meitou.NarkPlace.Read(r, 0)))
+               && Refused(() => Wire((place with { At = new System.Numerics.Vector3(float.NaN, 0, 0) }).Write, r => PZA.NarkOS.Meitou.NarkPlace.Read(r, 0))),
+            "multiplayer: an empty lab id, too many cores and a NaN position are refused");
+        int who = 1;
+        PZA.NarkOS.Meitou.NetRules.SeatOf = (_, _) => new PZA.NarkOS.Meitou.SeatInfo(who, 7, []);
+        bool guest = PZA.NarkOS.Meitou.NetRules.Allow(null!, place);
+        who = 0;
+        bool host = PZA.NarkOS.Meitou.NetRules.Allow(null!, place);
+        PZA.NarkOS.Meitou.NetRules.SeatOf = null;
+        Expect(!guest && host && !PZA.NarkOS.Meitou.NetRules.Allow(null!, place), "multiplayer: only the host's seat may place a test terminal");
+    }
+
+    sealed class FakeMissiles : PZA.NarkOS.Core.IMissiles
+    {
+        public int State = 2, Launched;
+        public System.Numerics.Vector3 LaunchedAt;
+        public bool Present => true;
+        public IReadOnlyList<PZA.NarkOS.Core.SiloInfo> Silos() => [new(4, new System.Numerics.Vector3(0, 0, 0), true, 0)];
+        public bool CanLaunch(int silo, System.Numerics.Vector3 target, out string why) { why = "too close"; return target.Length() > 100; }
+        public int Launch(int silo, System.Numerics.Vector3 target) { Launched++; LaunchedAt = target; return 77; }
+        public PZA.NarkOS.Core.MissileState? Status(int missile) => State == 0 ? null : new(State, default, 12, LaunchedAt);
+    }
+
+    // 'strike': target, arm, confirm, ten seconds of game time, away, impact
+    static void StrikeCheck()
+    {
+        var fake = new FakeMissiles();
+        var strike = new PZA.NarkOS.Core.LaunchControl(fake, () => [new("Squin", new System.Numerics.Vector2(1000, -2000), PZA.NarkOS.Core.TopoKind.Town)]);
+        string Say(params string[] a) => string.Join("\n", strike.Run(a).Select(l => l.Text));
+        string Notes() { var t = ""; while (strike.TryNotice(out var l)) t += l.Text + "\n"; return t; }
+        strike.Tick(100);
+        Expect(Say("launch").Contains("no target") && Say("confirm").Contains("nothing armed"), "strike: nothing launches without a target");
+        Expect(Say("target", "3000,", "-4000").Contains("3000, -4000") && strike.Target.Z == -4000, "strike: takes Map Coordinates' 'X, Z'");
+        Expect(Say("target", "1e9", "0").Contains("off the world") && strike.Target.X == 3000, "strike: a point off the world is refused");
+        Expect(Say("target", "squin").Contains("Squin") && strike.Target.X == 1000, "strike: a town by name");
+        Expect(Say("launch").Contains("ARMED"), "strike: arms");
+        Say("confirm");
+        strike.Tick(399);
+        Expect(fake.Launched == 0 && strike.CountingDown, "strike: holds through the countdown");
+        strike.Tick(400);
+        Expect(fake.Launched == 1 && strike.Flying && Notes().Contains("AWAY"), "strike: launches at zero");
+        Expect(!strike.SetTarget(5, 5) && Say("abort").Contains("no recall"), "strike: no retarget or recall in flight");
+        fake.State = 3;
+        strike.Tick(401);
+        strike.Tick(420);
+        Expect(!strike.Flying && Notes().Contains("IMPACT"), "strike: reports the impact");
+        Say("launch"); Say("confirm"); Say("abort");
+        strike.Tick(2000);
+        Expect(fake.Launched == 1, "strike: an abort stands it down");
+        strike.SetTarget(10, 10);
+        Expect(Say("launch").Contains("too close"), "strike: says why the silo refuses");
+        fake.State = 0;
+        strike.SetTarget(5000, 5000);
+        Say("launch"); Say("confirm");
+        strike.Tick(3000);
+        strike.Tick(3100);
+        Expect(strike.Flying, "strike: a missile not yet readable is waited for");
+        strike.Tick(3400);
+        Expect(!strike.Flying && Notes().Contains("telemetry lost"), "strike: a missile that never shows is given up");
+    }
+
+    // the user's first strike landed with Z's sign lost: a Map Coordinates paste, typed through the real command line, must land on its town
+    static void StrikePasteCheck()
+    {
+        var stack = new System.Numerics.Vector2(-56046.64f, -13188.14f);     // where the game has Stack
+        var strike = new PZA.NarkOS.Core.LaunchControl(new FakeMissiles(), () =>
+            [new("Stack", stack, PZA.NarkOS.Core.TopoKind.Town), new("Squin", new System.Numerics.Vector2(-62461, 16347), PZA.NarkOS.Core.TopoKind.Town)]);
+        string Type(string line)
+        {
+            var parsed = PZA.NarkOS.Core.CommandLine.Parse(line);
+            return parsed.Ok ? string.Join("\n", strike.Run(parsed.Commands[0].Args).Select(l => l.Text)) : "parse error";
+        }
+        float Off() => System.Numerics.Vector2.Distance(new(strike.Target.X, strike.Target.Z), stack) / 10f;
+        string said = Type("strike target -56047, -13188");                  // what Shift-click on the map copies there
+        Expect(Off() <= 50 && said.Contains("at Stack"), $"strike: a Map Coordinates paste lands on its town ({Off():0.0} m)");
+        Type("strike target -55900,-13400");
+        Expect(Off() <= 50, "strike: without the space too, a few dozen metres out");
+        said = Type("strike target -56047, 13188");
+        Expect(said.Contains("CHECK THE SIGN") && said.Contains("-13188 would be Stack") && said.Contains("of Squin"), "strike: a lost minus sign is pointed out");
+        said = Type("strike target -56047, -25188");
+        Expect(said.Contains("1.2 km N of Stack"), "strike: the target is told from the nearest town");
+        Type("strike target Stack");
+        Expect(Off() <= 1, "strike: 'target Stack' is Stack");
+    }
+
     static void UltimaCheck(string dir)
     {
         Console.WriteLine("== IRON MARCH ('ironmarch') roguelite");
@@ -1034,18 +1162,102 @@ end
         Expect(!game.InBattle, $"UltimaGame: battle resolves cleanly (mode={game.ModeName})");
         Expect(game.OnKey('q') && game.Done, "UltimaGame: Q exits cleanly");
 
-        // 3D Holographic Terrain & Voxel Map ('map' / 'topo')
+        // 3D Holographic Terrain & Voxel Map ('map' / 'topo'): north-up, centred on the character, pannable, heights in metres
+        // The test land is a slope that rises toward the NORTH (-Z) and to the EAST (+X): height units = 1000 + (-z) * 0.5 + x * 0.25.
+        var hero = new System.Numerics.Vector3(100f, 1300f, -200f);   // 1300 units = 120 m above the sea (100 units), on ground 1000 + 100 + 25 = 1125
+        float Land(float x, float z) => 1000f - z * 0.5f + x * 0.25f;
         var topo = new TopoMapGame(
-            getCenter: () => new System.Numerics.Vector2(100, -200),
-            sampleHeight: (x, z) => 20f + MathF.Sin(x * 0.005f) * 30f,
-            getBeacons: () => [new TopoBeacon("Outpost", new System.Numerics.Vector2(250, -150), false)]);
-        Expect(topo.RenderMode == 0 && topo.LiveTerrain && topo.LargeScreen, "TopoMapGame: starts in VOXEL hologram mode with live heightmap sampling");
-        topo.OnKey('v');
-        Expect(topo.RenderMode == 1, "TopoMapGame: [V] switches VOXEL -> MESH");
+            getHero: () => new TopoHero("Beep", hero),
+            sampleHeight: (x, z) => Land(x, z),
+            getBeacons: () => [new TopoBeacon("Outpost", new System.Numerics.Vector2(250, -150), TopoKind.Outpost)]);
+        Expect(topo.RenderMode == 1 && topo.LiveTerrain && topo.LargeScreen, "TopoMapGame: starts in the smooth MESH mode with live heightmap sampling");
+        Expect(topo.HasHero && topo.Centre == new System.Numerics.Vector2(100f, -200f), "TopoMapGame: opens centred on the selected character, not the terminal");
+        Expect(MathF.Abs(topo.Span - 1500f) < 0.01f, "TopoMapGame: the view radius is in metres (1.5 km by default; one unit is 0.1 m)");
+        var ro = topo.HeroReadout();
+        Expect(ro is { HasGround: true } && MathF.Abs(ro.Value.AboveSeaM - 120f) < 0.01f && MathF.Abs(ro.Value.AboveGroundM - 17.5f) < 0.01f,
+            $"TopoMapGame: height readout in metres ({ro?.AboveGroundM:0.0} above ground, {ro?.AboveSeaM:0.0} above the sea)");
         topo.OnKey('v');
         Expect(topo.RenderMode == 2, "TopoMapGame: [V] switches MESH -> WIRE");
+        topo.OnKey('v');
+        Expect(topo.RenderMode == 0, "TopoMapGame: [V] switches WIRE -> VOXEL");
+        topo.OnKey('v');
+        Expect(topo.RenderMode == 1, "TopoMapGame: [V] comes back to MESH");
         topo.OnKey('x');
-        Expect(topo.Span > 2000f, $"TopoMapGame: [X] widens scan radius to ±{topo.Span:0}m");
+        Expect(MathF.Abs(topo.Span - 5000f) < 0.01f, $"TopoMapGame: [X] widens the radius to {topo.Span:0} m");
+        topo.OnKey('z');
+        topo.OnKey('m');
+        Expect(topo.Span >= 14700f && topo.Centre == System.Numerics.Vector2.Zero, "TopoMapGame: [M] shows the whole world (15 km radius around the centre, the world is 14.7 km each way)");
+        topo.OnKey('c');
+        for (int i = 0; i < 2; i++) topo.OnKey('z');
+        Expect(MathF.Abs(topo.Span - 1500f) < 0.01f, "TopoMapGame: [Z] narrows back to 1.5 km");
+        // pan: I = north (-Z), L = east (+X), C = back to the character
+        var c0 = topo.Centre;
+        topo.OnKey('i');
+        Expect(topo.Centre.Y < c0.Y && topo.Centre.X == c0.X, "TopoMapGame: [I] pans north (world -Z)");
+        topo.OnKey('l');
+        Expect(topo.Centre.X > c0.X, "TopoMapGame: [L] pans east (world +X)");
+        for (int i = 0; i < 400; i++) topo.OnKey('j');
+        Expect(topo.Centre.X >= -147456f, "TopoMapGame: panning stops at the edge of the world");
+        topo.OnKey('c');
+        Expect(topo.Centre == new System.Numerics.Vector2(100f, -200f), "TopoMapGame: [C] re-centres on the character");
+        // north-up and not mirrored: the land rises to the north and the east, so after Resample the top row (north) must be higher than the bottom row
+        // and the right column (east) higher than the left; the test reads this through the rendered frame's colour bands (high = crimson) in the HUD-free corners
+        Expect(topo.NorthEdgeHigher && topo.EastEdgeHigher, "TopoMapGame: north is at the top and east at the right (heights rise north and east in the test land)");
+        // markers: a town and a ruin near the character are drawn as icons in their own colours, and the compass and legend are on screen
+        RgbaBuffer.Enabled = true;
+        var topo2 = new TopoMapGame(
+            getHero: () => new TopoHero("Beep", new System.Numerics.Vector3(100f, 1300f, -200f)),
+            sampleHeight: (x, z) => Land(x, z),
+            getBeacons: () =>
+            [
+                new TopoBeacon("Squin", new System.Numerics.Vector2(100f, -700f), TopoKind.Town),
+                new TopoBeacon("Old Lab", new System.Numerics.Vector2(600f, 0f), TopoKind.Ruins),
+                new TopoBeacon("Far Away", new System.Numerics.Vector2(900000f, 0f), TopoKind.Town),
+            ],
+            getRoads: () => [[new System.Numerics.Vector2(100f, -700f), new System.Numerics.Vector2(3500f, -3500f), new System.Numerics.Vector2(6000f, 0f)]]);
+        topo2.Render();
+        int Count(byte r, byte g, byte b)
+        {
+            var px = topo2.RgbaFrame!.RawBytes; int n = 0;
+            for (int i = 0; i + 3 < px.Length; i += 4) if (px[i] == r && px[i + 1] == g && px[i + 2] == b) n++;
+            return n;
+        }
+        Expect(Count(245, 205, 70) >= 20, $"TopoMapGame: a town is drawn as a gold icon ({Count(245, 205, 70)} px)");
+        Expect(Count(80, 230, 245) >= 8, $"TopoMapGame: a ruin is drawn as a cyan icon ({Count(80, 230, 245)} px)");
+        Expect(Count(245, 120, 90) >= 4, "TopoMapGame: the compass shows north");
+        Expect(Count(214, 176, 108) >= 10, $"TopoMapGame: a road between two places is drawn ({Count(214, 176, 108)} px)");
+        if (Environment.GetEnvironmentVariable("PZA_TOPO_DUMP") is { Length: > 0 } dumpDir)
+        {
+            // pictures for review: a richer test land (rolling hills, a sea to the south-west) and a spread of places, written as raw RGBA
+            float Rolling(float x, float z) => 1000f + 450f * MathF.Sin(x * 0.00005f + 0.5f) * MathF.Cos(z * 0.00007f) + 120f * MathF.Sin((x + z) * 0.00004f) - 600f * MathF.Max(0f, MathF.Sin(x * 0.00003f + 4.0f) - 0.55f) + 30f * MathF.Sin(x * 0.0004f) * MathF.Sin(z * 0.0003f);
+            var places = new List<TopoBeacon>
+            {
+                new("The Hub", new System.Numerics.Vector2(0f, -250f), TopoKind.Town), new("Squin", new System.Numerics.Vector2(3500f, -2500f), TopoKind.Town),
+                new("Stack", new System.Numerics.Vector2(-3000f, 3000f), TopoKind.Town), new("Mongrel", new System.Numerics.Vector2(-9000f, -6000f), TopoKind.Town),
+                new("Stoat", new System.Numerics.Vector2(1500f, 1200f), TopoKind.Village), new("Sho-Ban", new System.Numerics.Vector2(-1800f, -1500f), TopoKind.Village),
+                new("Outpost 4", new System.Numerics.Vector2(700f, 900f), TopoKind.Outpost), new("Ancient Lab", new System.Numerics.Vector2(-700f, 1100f), TopoKind.Ruins),
+                new("Beak Thing Nest", new System.Numerics.Vector2(300f, -1100f), TopoKind.Nest), new("Fort Gem", new System.Numerics.Vector2(2600f, 2200f), TopoKind.Fort),
+                new("", new System.Numerics.Vector2(120f, -180f), TopoKind.Squad), new("", new System.Numerics.Vector2(160f, -210f), TopoKind.Squad),
+            };
+            foreach (var (name, span, key) in new[] { ("a_town", 'z', 'q'), ("b_region", 'x', 'q'), ("c_world", 'm', 'q'), ("d_mesh", 'z', 'q') })
+            {
+                RgbaBuffer.Enabled = true;
+                var shot = new TopoMapGame(getHero: () => new TopoHero("Beep", new System.Numerics.Vector3(100f, 1300f, -200f)), sampleHeight: (x, z) => Rolling(x, z), getBeacons: () => places);
+                if (name == "a_town") { shot.OnKey('z'); }
+                if (name == "b_region") { shot.OnKey('x'); }
+                if (name == "c_world") { shot.OnKey('m'); }
+                if (name == "d_mesh") { shot.OnKey('v'); shot.OnKey('v'); }
+                shot.Tick(0.05); shot.Render();
+                File.WriteAllBytes(Path.Combine(dumpDir, name + ".rgba"), shot.RgbaFrame!.RawBytes);
+                RgbaBuffer.Enabled = false;
+            }
+        }
+        RgbaBuffer.Enabled = false;
+
+        hero = new System.Numerics.Vector3(100f, 1000f, -200f);   // 1000 units: 90 m under the sea height and 125 units under the ground
+        topo.Tick(0.6);
+        var under = topo.HeroReadout();
+        Expect(under is { } u && u.State.Contains("UNDERGROUND"), $"TopoMapGame: a character below the ground is told so ({under?.State})");
         Expect(topo.OnKey('q') && topo.Done, "TopoMapGame: Q exits cleanly");
     }
 }

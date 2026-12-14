@@ -29,6 +29,8 @@ public sealed class NarkOSMod : IMod
     public static string Version { get; private set; } = "?";
     public static Terminal Term { get; private set; } = null!;
     public static bool Crt { get; private set; }
+    /// <summary>The 'strike' console: the map and others set a target through Strike.SetTarget.</summary>
+    public static LaunchControl? Strike { get; private set; }
 
     static readonly Screen s_screen = new();
     static readonly float[] s_packed = new float[Screen.PackedFloats];
@@ -77,9 +79,26 @@ public sealed class NarkOSMod : IMod
     [MethodImpl(MethodImplOptions.NoInlining)]
     static void AskPlace()
     {
+        if (NetLink.Remote)   // the headless test on a joined player: the same command the debug row sends
+        {
+            if (NetLink.Registered && s_context is { } c) c.Enqueue(new NarkPlace(LabProbe.Hero is { } h ? h.Pos : default, 2) { Tick = c.Tick });
+            return;
+        }
         var sel = PzaUi.SelectedCharacters().ToArray();
         TerminalSystem.Ask((w, t) => t.PlaceForTest(w, default, sel, 2));
     }
+
+    /// <summary>A joined player's breach goes to the server, which pays it once per lab; the line to print.</summary>
+    public static string SendBreach(string labId, string terminalSite)
+    {
+        if (!NetLink.Registered || s_context is not { } c) return "Hack rewards are single player (not paid in a joined game).";
+        c.Enqueue(new NarkBreach(labId, terminalSite) { Tick = c.Tick });
+        Log($"multiplayer: breach of {labId} sent to the server");
+        return "Breach data sent: the server delivers it to your squad (once per lab).";
+    }
+
+    /// <summary>A row that reads the server's lists: in a joined game with nothing from the server it says why instead of "none".</summary>
+    static IEnumerable<Line> Served(Func<IEnumerable<Line>> run) => NetLink.Waiting ? [new(NetLink.WaitingText, Ink.Inverse)] : run();
 
     /// <summary>The casino computer's stool (TerminalSystem.StoolAsk, set on the serial step): sitting down boots the house terminal, standing
     /// up switches it off (only when the house terminal is the one on).</summary>
@@ -117,23 +136,25 @@ public sealed class NarkOSMod : IMod
         var models = MeshFiles.Load(context.Folder, Log);
         Log($"models: {models.Count} loaded from models\\");
         LabProbe.Init(context, Log);
-        shell.Add(new ShellProgram("scan", "Scan for nearby Second Empire Ancient Labs / Ruins", _ => LabProbe.RunScan(Flavour(), Cores)));
-        shell.Add(new ShellProgram("ping", "Ping a scanned Ancient Lab ('ping 1', Science check)", args => LabProbe.RunPing(Flavour(), Cores, args)));
-        shell.Add(new ShellProgram("probe", "Probe a decoded lab's guard presence ('probe 1', Science)", args => LabProbe.RunProbe(Flavour(), Cores, args)));
+        shell.Add(new ShellProgram("scan", "Scan for nearby Second Empire Ancient Labs / Ruins", _ => Served(() => LabProbe.RunScan(Flavour(), Cores))));
+        shell.Add(new ShellProgram("ping", "Ping a scanned Ancient Lab ('ping 1', Science check)", args => Served(() => LabProbe.RunPing(Flavour(), Cores, args))));
+        shell.Add(new ShellProgram("probe", "Probe a decoded lab's guard presence ('probe 1', Science)", args => Served(() => LabProbe.RunProbe(Flavour(), Cores, args))));
         shell.Add(new ShellProgram("logs", "Read Second Empire archive logs from a decoded lab ('logs 1')", args => LabProbe.RunLogs(Flavour(), args)));
-        shell.Add(new ShellProgram("gate", "Remote outpost gate control ('gate [status|open|close|lock]')", args => BaseControl.RunGate(s_context, args)));
-        shell.Add(new ShellProgram("alerts", "Perimeter sensor radar for approaching groups / raids", _ => BaseControl.RunAlerts(Cores)));
-        shell.Add(new ShellProgram("hack", "Breach a pinged Ancient Lab ('hack 1', timed 3D ICE)", args => LabProbe.RunHackError(Flavour(), Cores, args))
+        shell.Add(new ShellProgram("gate", "Remote outpost gate control ('gate [status|open|close|lock]')", args => Served(() => BaseControl.RunGate(s_context, args))));
+        shell.Add(new ShellProgram("alerts", "Perimeter sensor radar for approaching groups / raids", _ => Served(() => BaseControl.RunAlerts(Cores))));
+        shell.Add(new ShellProgram("hack", "Breach a pinged Ancient Lab ('hack 1', timed 3D ICE)", args => Served(() => LabProbe.RunHackError(Flavour(), Cores, args)))
         {
             Session = args => LabProbe.OpenHackSession(Flavour(), Cores, args, shell),
         });
-        shell.Add(new ShellProgram("cam", "Live CCTV security camera feeds (requires built cameras)", _ =>
+        Strike = new LaunchControl(new MissileLink(), () => LabProbe.MapSites) { Log = Log };
+        shell.Add(new ShellProgram("strike", "Ballistic missile launch control ('strike help'; needs a silo)", args => NetLink.Remote ? [new(NetLink.NotAvailable, Ink.Inverse)] : Strike.Run(args)));
+        shell.Add(new ShellProgram("cam", "Live CCTV security camera feeds (requires built cameras)", _ => Served(() =>
             [new("NO SECURITY CAMERAS DETECTED.", Ink.Inverse),
-             new("Build NarkOS Security Cameras (TECH menu) on gate, wall or building light mounts.", Ink.Dim)])
+             new("Build NarkOS Security Cameras (TECH menu) on gate, wall or building light mounts.", Ink.Dim)]))
         {
             Session = _ => TerminalSystem.Cameras.Count > 0 ? new CctvSession(LabProbe.AnchorXz, TerminalSystem.View) : null,
         });
-        shell.Add(new ShellProgram("wrist", "Show wireless NarkOS Wrist Unit uplinks on your squad", _ => RunWristStatus()));
+        shell.Add(new ShellProgram("wrist", "Show wireless NarkOS Wrist Unit uplinks on your squad", _ => Served(RunWristStatus)));
         shell.Add(new ShellProgram("ruin", "PSX 3D archive explorer ('ruin demo' auto-tour)", _ => [])
         {
             Session = args => new RuinGame(args.Any(a => a.Equals("demo", StringComparison.OrdinalIgnoreCase))),
@@ -173,9 +194,16 @@ public sealed class NarkOSMod : IMod
         }
         shell.Add(new ShellProgram("ironmarch", "IRON MARCH — Kenshi wasteland survival roguelite", _ => []) { Session = _ => OpenIronMarch() });
         IShellSession OpenTopo() => new TopoMapGame(
-            getCenter: () => LabProbe.AnchorXz ?? Vector2.Zero,
+            getHero: () => LabProbe.Hero is { } h ? new TopoHero(h.Name, h.Pos) : null,
             sampleHeight: HostAccess.SampleHeight,
-            getBeacons: () => TerminalSystem.View.Select(v => new TopoBeacon(v.Name, new Vector2(v.Position.X, v.Position.Z), false)).ToArray());
+            getBeacons: () =>
+            {
+                var all = new List<TopoBeacon>(LabProbe.MapSites);
+                foreach (var v in TerminalSystem.View) all.Add(new TopoBeacon(v.Name, new Vector2(v.Position.X, v.Position.Z), TopoKind.Terminal));
+                foreach (var p in LabProbe.Players) all.Add(new TopoBeacon("", new Vector2(p.X, p.Z), TopoKind.Squad));
+                return all;
+            },
+            getRoads: () => LabProbe.MapRoads);
         shell.Add(new ShellProgram("map", "3D holographic voxel/mesh terrain map around your live position", _ => []) { Session = _ => OpenTopo() });
         shell.Add(new ShellProgram("topo", "Alias for 'map' (3D holographic terrain map)", _ => []) { Session = _ => OpenTopo() });
         if (host is null) Log("MeitouMoonscript did not answer: the shell runs its built-ins only");
@@ -311,10 +339,18 @@ public sealed class NarkOSMod : IMod
     {
         context.AddSystem("pza.narkos.terminals", b => new TerminalSystem(b), SystemAnchor.End);
         context.AddUi(new TerminalMenu());
+        Log(NetLink.Register(context) ? "multiplayer: registered (a joined player gets terminals, cameras, gates, wrist units; breaches paid by the server)"
+            : "multiplayer: this Meitou has no networked mod API; single player only");
         context.AddDebugCommand(Strings.T("debug.place"), c =>
         {
             var at = c.Target;
             var sel = c.Selected.ToArray();
+            if (NetLink.Remote)
+            {
+                if (!NetLink.Registered) return NetLink.NotAvailable;
+                c.Enqueue(new NarkPlace(at, 2) { Tick = c.Tick });
+                return "asked the server (host only)";
+            }
             TerminalSystem.Ask((w, t) => t.PlaceForTest(w, at, sel, 2));
             return "asked";
         });
@@ -400,6 +436,12 @@ public sealed class NarkOSMod : IMod
                     s_demoFile = Environment.GetEnvironmentVariable("PZA_NARKOS_DEMO");   // listen again for 'use'
                     try { File.Delete(s_demoFile!); } catch (Exception) { }
                 }
+                else if (what == "breach" && NetLink.Remote)
+                {
+                    if (LabProbe.FirstOpenLab() is { } lab) Log("PZA_NARKOS_DEMO: " + SendBreach(lab, ""));
+                    s_demoFile = Environment.GetEnvironmentVariable("PZA_NARKOS_DEMO");
+                    try { File.Delete(s_demoFile!); } catch (Exception) { }
+                }
                 else if (what == "use" && HasTerminalApi())
                 {
                     Log("PZA_NARKOS_DEMO: switching on the first finished terminal, as its right-click row does");
@@ -412,8 +454,17 @@ public sealed class NarkOSMod : IMod
                 }
             }
         }
-        if (Interlocked.Exchange(ref s_worldFlag, 0) == 1) Term.Shell.CloseSession();
-        if (HasTerminalApi()) TakeStoolAsk();
+        if (Interlocked.Exchange(ref s_worldFlag, 0) == 1) { Term.Shell.CloseSession(); Strike?.Reset(); }
+        if (Strike is { } strike)
+        {
+            strike.Tick(Interlocked.Read(ref WorldTick));
+            while (strike.TryNotice(out var line))
+            {
+                Log(line.Text);
+                if (Term.Power == Power.On && Term.Shell.ActiveSession is null) Term.Shell.Out.Add(line.Text, line.Ink);
+            }
+        }
+        if (HasTerminalApi()) { NetLink.Frame(); TakeStoolAsk(); }
         if (s_useWhenBuilt && UseFirstTerminal())
         {
             s_useWhenBuilt = false;
@@ -437,7 +488,11 @@ public sealed class NarkOSMod : IMod
             KeysWindow.Close();
             Log("power off");
         }
-        if (before == Power.Booting && Term.Power == Power.On) Log("boot finished: shell up\n" + ScreenText());
+        if (before == Power.Booting && Term.Power == Power.On)
+        {
+            if (NetLink.Remote) Term.Shell.Out.Add(NetLink.JoinNote, Ink.Bright);
+            Log("boot finished: shell up\n" + ScreenText());
+        }
         foreach (var cue in Term.TakeCues()) Play(cue);
         if (Term.Power == Power.Off && !s_powered) return;
         Frames++;
