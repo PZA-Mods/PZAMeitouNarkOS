@@ -1,5 +1,7 @@
 # PZA's NarkOS for Meitou
 
+[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/V1V52D7I3O)
+
 > **Version 0.1.1 (prototype; multiplayer pass: a joined player's breach rewards and test placement are server-checked)** · Meitou `>=0.20.1` (the CRT needs 0.24.1's post passes; older games get a flat screen) ·
 > needs MeitouMoonscript `>=0.12.0` · mod id `pza.narkos` · not released
 
