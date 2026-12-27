@@ -38,7 +38,7 @@ Copy-Item (Join-Path $bin.FullName "PZANarkOS.Meitou.dll") $stage -Force
 $doomDll = Join-Path $here "ManagedDoom.Core\bin\Release\net11.0\ManagedDoom.Core.dll"
 if (Test-Path $doomDll) { Copy-Item $doomDll $stage -Force }
 Copy-Item (Join-Path $here "meitou.json") $stage -Force
-foreach ($d in "programs", "sounds", "ui", "meshes", "pictures", "models", "wads") {
+foreach ($d in "programs", "sounds", "tapes", "ui", "meshes", "pictures", "models", "wads") {
     if (Test-Path (Join-Path $here $d)) {
         New-Item -ItemType Directory -Force (Join-Path $stage $d) | Out-Null
         Copy-Item (Join-Path $here "$d\*") (Join-Path $stage $d) -Force
@@ -81,11 +81,7 @@ if ($Check) {
         Set-Content -Path $stamp -Value $runDir -Encoding ascii
     }
     $stagedDll = Join-Path $stage "PZANarkOS.Meitou.dll"
-    $moonFolder = if ($MoonscriptDir -ne "") { $MoonscriptDir } else { Join-Path $here "..\..\MeitouMoonSharp\mod\out\MeitouMoonscript" }
-    $moonDll = [System.IO.Path]::GetFullPath((Join-Path $moonFolder "MeitouMoonscript.dll"))
-    Copy-Item $moonDll $rt -Force
-    Copy-Item (Join-Path (Split-Path $moonDll) "MoonSharp.Interpreter.dll") $rt -Force
-    & dotnet build (Join-Path $here "tools\check\check.csproj") -c Release -nologo "-p:MeitouDir=$runDir" "-p:ModDll=$stagedDll" "-p:MoonscriptDll=$moonDll" -o (Join-Path $here "out\checkbin")
+    & dotnet build (Join-Path $here "tools\check\check.csproj") -c Release -nologo "-p:MeitouDir=$runDir" "-p:ModDll=$stagedDll" -o (Join-Path $here "out\checkbin")
     if ($LASTEXITCODE -ne 0) { throw "check tool build failed ($LASTEXITCODE)" }
     Copy-Item (Join-Path $here "out\checkbin\check.dll") $rt -Force
     Copy-Item $stagedDll $rt -Force

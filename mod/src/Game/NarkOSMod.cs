@@ -1,6 +1,5 @@
-extern alias moon;
 // PZA's NarkOS for Meitou. Author: PZA. Licence: GPLv3 or later.
-// The code mod's entry (meitou.json "entry"): an outpost computer on MeitouMoonscript. The terminal is drawn by one post pass in the Picture
+// The code mod's entry (meitou.json "entry"): an outpost computer on Meitou's bundled Lua runtime. The terminal is drawn by one post pass in the Picture
 // stage (Meitou 0.24.1 and newer: the CRT, its boot and its text, CrtShader); an older Meitou gets the same screen as plain text rows in the
 // keyboard window (the flat screen). Typing goes through a small PZA window's text box, so the game's keys stand down while you type.
 // Opened by the NARKOS button or F10 > Mods; no hotkey (every safe Shift letter is taken by PZA's other mods: docs/design.md section 8).
@@ -11,9 +10,8 @@ using System.Runtime.CompilerServices;
 using Meitou.Localisation;
 using Meitou.Modding;
 using Meitou.Simulation;
-using PZA.MeitouUi;
-using moon::PZA.Moonscript;
-using moon::PZA.Moonscript.Bridge;
+using PZA.Moonscript;
+using PZA.Moonscript.Bridge;
 using PZA.NarkOS.Core;
 
 namespace PZA.NarkOS.Meitou;
@@ -33,6 +31,9 @@ public sealed class NarkOSMod : IMod
     public static LaunchControl? Strike { get; private set; }
 
     static readonly Screen s_screen = new();
+    static readonly TapePlayer s_tape = new();
+    static object? s_tapeSoundHandle;
+    static string? s_pendingDeskCmd;
     static readonly float[] s_packed = new float[Screen.PackedFloats];
     static readonly object s_lock = new();
     static readonly Vector4[] s_text = new Vector4[Screen.PackedVec4];
@@ -70,6 +71,7 @@ public sealed class NarkOSMod : IMod
     static string? s_demoFile = Environment.GetEnvironmentVariable("PZA_NARKOS_DEMO") is { Length: > 3 } f ? f : null;
     static long s_demoLook;
     static bool s_useWhenBuilt;
+    static int s_typeTestStep, s_typeTestWait;
 
     static int s_worldFlag;
 
@@ -77,15 +79,31 @@ public sealed class NarkOSMod : IMod
     public static void WorldStarted() => Interlocked.Exchange(ref s_worldFlag, 1);
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    static void AskPlace()
+    static void AskPlace(Vector3? spot = null)
     {
         if (NetLink.Remote)   // the headless test on a joined player: the same command the debug row sends
         {
-            if (NetLink.Registered && s_context is { } c) c.Enqueue(new NarkPlace(LabProbe.Hero is { } h ? h.Pos : default, 2) { Tick = c.Tick });
+            if (NetLink.Registered && s_context is { } c) c.Enqueue(new NarkPlace(spot ?? (LabProbe.Hero is { } h ? h.Pos : default), 2) { Tick = c.Tick });
             return;
         }
-        var sel = PzaUi.SelectedCharacters().ToArray();
+        var sel = HostAccess.SelectedCharacters().ToArray();
         TerminalSystem.Ask((w, t) => t.PlaceForTest(w, default, sel, 2));
+    }
+
+    /// <summary>A spot Shift+clicked on the CRT map: onto the clipboard and into 'strike' as its target (launching still takes 'strike launch'
+    /// and 'strike confirm'). The map's banner words.</summary>
+    static string TakeSpot(System.Numerics.Vector2 at)
+    {
+        string text = MapPick.Format(at);
+        bool copied = false;
+        try { copied = HostAccess.Copy(text); }
+        catch (Exception e) when (e is not OutOfMemoryException) { Log("map: clipboard failed (" + e.GetType().Name + ")"); }
+        bool aimed = !NetLink.Remote && Strike?.SetTarget(at.X, at.Y) == true;
+        string where = Strike?.Where(at.X, at.Y) ?? "";
+        Log($"map: Shift+click {text} ({where}){(copied ? ", copied" : ", not copied")}{(aimed ? ", strike target set" : "")}");
+        Term.Shell.Out.Add($"map: {text} ({where}){(aimed ? " is the strike target" : "")}", Ink.Bright);
+        Term.Cue("beep");
+        return $" {text}{(copied ? " COPIED" : "")}{(aimed ? " + STRIKE TARGET" : "")}";
     }
 
     /// <summary>A joined player's breach goes to the server, which pays it once per lab; the line to print.</summary>
@@ -97,8 +115,16 @@ public sealed class NarkOSMod : IMod
         return "Breach data sent: the server delivers it to your squad (once per lab).";
     }
 
+    /// <summary>Queue a NarkoNet chat (kind=0) or MP mail (kind=1) packet to the multiplayer host.</summary>
+    public static void SendNarkoNet(byte kind, string target, string from, string text)
+    {
+        if (!NetLink.Registered || s_context is not { } c) return;
+        c.Enqueue(new NarkNetSend(kind, target, from, text) { Tick = c.Tick });
+    }
+
     /// <summary>A row that reads the server's lists: in a joined game with nothing from the server it says why instead of "none".</summary>
-    static IEnumerable<Line> Served(Func<IEnumerable<Line>> run) => NetLink.Waiting ? [new(NetLink.WaitingText, Ink.Inverse)] : run();
+    static IEnumerable<Line> Served(Func<IEnumerable<Line>> run) => NetLink.Waiting ? [new(NetLink.WaitingText, Ink.Inverse)]
+        : NetRules.SwitchedOff ? [new("NarkOS's world features are switched off in this world ('narkos on').", Ink.Inverse)] : run();
 
     /// <summary>The casino computer's stool (TerminalSystem.StoolAsk, set on the serial step): sitting down boots the house terminal, standing
     /// up switches it off (only when the house terminal is the one on).</summary>
@@ -128,10 +154,11 @@ public sealed class NarkOSMod : IMod
         if (plus >= 0) Version = Version[..plus];
 
         s_group = context.AddSettings(Settings);
-        foreach (var l in PzaSettings.Keep(s_group, context.Folder)) Log(l);
+        foreach (var l in NarkSettingsStore.Keep(s_group, context.Folder, Log)) Log(l);
         foreach (var line in Strings.Text.Init(context.Folder, Loc.Language?.Code ?? "en", "auto", "lang/meitou.{code}.txt")) Log(line);
 
-        var host = context.Dependency<IScriptHost>("pza.moonscript");
+        var host = new LocalScriptHost(Version, Log);
+        NarkOrgBridge.Attach(context, Log);
         var shell = new Shell(Flavour(), Strings.Core);
         var models = MeshFiles.Load(context.Folder, Log);
         Log($"models: {models.Count} loaded from models\\");
@@ -148,6 +175,14 @@ public sealed class NarkOSMod : IMod
         });
         Strike = new LaunchControl(new MissileLink(), () => LabProbe.MapSites) { Log = Log };
         shell.Add(new ShellProgram("strike", "Ballistic missile launch control ('strike help'; needs a silo)", args => NetLink.Remote ? [new(NetLink.NotAvailable, Ink.Inverse)] : Strike.Run(args)));
+        var link = new DroneLink();
+        var drone = new DroneConsole(link, () => LabProbe.MapSites, () => HostAccess.ReadCamera(out var at, out _, out _, out _) ? at : null) { Log = Log };
+        shell.Add(new ShellProgram("drone", "Loitering drone control ('drone help'; needs PZA's Stobe's Foundry)",
+            args => NetLink.Remote ? [new(NetLink.NotAvailable, Ink.Inverse)] : drone.Run(args))
+        {
+            Session = args => !NetLink.Remote && args.Count == 1 && args[0].Equals("feed", StringComparison.OrdinalIgnoreCase)
+                && link.HasPose && link.Pose(out _, out _, out _) ? new DroneSession(link) : null,
+        });
         shell.Add(new ShellProgram("cam", "Live CCTV security camera feeds (requires built cameras)", _ => Served(() =>
             [new("NO SECURITY CAMERAS DETECTED.", Ink.Inverse),
              new("Build NarkOS Security Cameras (TECH menu) on gate, wall or building light mounts.", Ink.Dim)]))
@@ -155,6 +190,46 @@ public sealed class NarkOSMod : IMod
             Session = _ => TerminalSystem.Cameras.Count > 0 ? new CctvSession(LabProbe.AnchorXz, TerminalSystem.View) : null,
         });
         shell.Add(new ShellProgram("wrist", "Show wireless NarkOS Wrist Unit uplinks on your squad", _ => Served(RunWristStatus)));
+        shell.Add(new ShellProgram("whoami", "Show operator clearance tier & mounted hardware tokens", _ => LoreArchive.RunWhoAmI(CurrentAuth())));
+        shell.Add(new ShellProgram("archive", "World's End & Second Empire archive ('archive <id|tokens>')", args => LoreArchive.RunArchive(CurrentAuth(), args)));
+        shell.Add(new ShellProgram("mail", "Outpost wire messaging & dead-drop relay ('mail read|send')", args => LabProbe.RunMail(CurrentAuth(), args)));
+        shell.Add(new ShellProgram("chat", "NarkoNet outpost IRC/radio chat ('chat <msg>|join|channels')", args => LabProbe.RunNarkoNet(CurrentAuth(), args)));
+        shell.Add(new ShellProgram("narkonet", "Alias for 'chat' (NarkoNet multiplayer IRC relay)", args => LabProbe.RunNarkoNet(CurrentAuth(), args)));
+        shell.Add(new ShellProgram("irc", "Alias for 'chat' (NarkoNet multiplayer IRC relay)", args => LabProbe.RunNarkoNet(CurrentAuth(), args)));
+        shell.Add(new ShellProgram("catwire", "CATWIRE.EXE NarkoNet cat-transfer clearinghouse ('catwire wire <to> <cats>')", args => LabProbe.RunCatWire(CurrentAuth(), args)));
+        shell.Add(new ShellProgram("wire", "Alias for 'catwire' (CATWIRE.EXE clearinghouse)", args => LabProbe.RunCatWire(CurrentAuth(), args)));
+        shell.Add(new ShellProgram("bank", "Alias for 'catwire' (CATWIRE.EXE clearinghouse)", args => LabProbe.RunCatWire(CurrentAuth(), args)));
+        shell.Add(new ShellProgram("plc", "Outpost Redstone automation ('plc preset defense' / 'plc add ...')", args => LabProbe.RunPlc(args)));
+        shell.Add(new ShellProgram("pwd", "Print current virtual filesystem directory", _ => LabProbe.RunPwd()));
+        shell.Add(new ShellProgram("cd", "Change virtual filesystem directory (/home, /etc, /var/log, /dev)", args => LabProbe.RunCd(args)));
+        shell.Add(new ShellProgram("dir", "List virtual filesystem directory contents", args => LabProbe.RunDir(args)));
+        shell.Add(new ShellProgram("cat", "Read a file or virtual device ('cat /dev/gates', 'cat readme.txt')", args => LabProbe.RunCat(CurrentAuth(), shell.Host, args)));
+        shell.Add(new ShellProgram("write", "Write a text file under /home ('write notes.txt ...')", args => LabProbe.RunWrite(args)));
+        shell.Add(new ShellProgram("rm", "Delete a user file under /home", args => LabProbe.RunRm(args)));
+        IShellSession? OpenTape(IReadOnlyList<string> args)
+        {
+            if (args.Count == 0) return null;
+            var j = TapePlayer.Find(args[0]);
+            var auth = CurrentAuth();
+            if (j is null || j.MinTier > auth.Tier) return null;
+            bool direct = j.PreferredToken is not null && auth.HasToken(j.PreferredToken);
+            return new TapeSession(s_tape, j, direct, PlayTapeClip, StopTapeClip);
+        }
+        shell.Add(new ShellProgram("play", "Holotape audio journal deck ('play [finch|iyo|catlon|stop]')", args => s_tape.RunCommand(CurrentAuth(), args)) { Session = OpenTape });
+        shell.Add(new ShellProgram("tape", "Alias for 'play' (holotape audio journal deck)", args => s_tape.RunCommand(CurrentAuth(), args)) { Session = OpenTape });
+        shell.Add(new ShellProgram("foundry", "Launch Stobe's Foundry (FOUNDRY.EXE) window", _ => RunFoundryExe()));
+        IShellSession OpenDesk()
+        {
+            static bool Has(string type, string asm) => ApiReader.FindLoaded(type, asm) is not null;
+            var dl = ApiReader.Targets["dustlife"];
+            bool hasDust = Has(dl.Type, dl.Assembly);
+            bool hasRec = Has("PZA.ServiceRecord.Meitou.ServiceRecordApi", "PZAServiceRecord.Meitou");
+            var tiles = DesktopSession.BuildGameTiles(Economy.Present, hasDust, hasRec, FoundryBridge.Present);
+            return new DesktopSession(CurrentAuth, cmd => s_pendingDeskCmd = cmd, () => Settings.Glass == Glass.Flat ? 0f : 0.11f, tiles);
+        }
+        shell.Add(new ShellProgram("desk", "Clickable blue-phosphor app icon desktop launcher", _ => []) { Session = _ => OpenDesk() });
+        shell.Add(new ShellProgram("menu", "Alias for 'desk' (clickable app icon launcher)", _ => []) { Session = _ => OpenDesk() });
+        shell.Add(new ShellProgram("apps", "Alias for 'desk' (clickable app icon launcher)", _ => []) { Session = _ => OpenDesk() });
         shell.Add(new ShellProgram("ruin", "PSX 3D archive explorer ('ruin demo' auto-tour)", _ => [])
         {
             Session = args => new RuinGame(args.Any(a => a.Equals("demo", StringComparison.OrdinalIgnoreCase))),
@@ -180,6 +255,8 @@ public sealed class NarkOSMod : IMod
             Session = args => DoomSession.FindWad(context.Folder, args.Count > 0 ? args[0] : null) is { } wad ? new DoomSession(wad) : null,
         });
         var ironMarchAtlas = UltimaAtlas.LoadFromDirectory(context.Folder);
+        int holos = TapePlayer.LoadHolograms(context.Folder);
+        Log($"tapes: {holos} hologram portrait(s) loaded from tapes\\");
         Log($"ironmarch: sprites {(ironMarchAtlas.Tiles is not null ? "tiles " : "")}{(ironMarchAtlas.Actors is not null ? "actors " : "")}{(ironMarchAtlas.Bosses is not null ? "bosses " : "")}{(ironMarchAtlas.Items is not null ? "items" : "")}".Trim());
         IShellSession OpenIronMarch()
         {
@@ -193,7 +270,7 @@ public sealed class NarkOSMod : IMod
                 saveRun: b => NarkSave.Current.Set("ironmarch.run", b));
         }
         shell.Add(new ShellProgram("ironmarch", "IRON MARCH — Kenshi wasteland survival roguelite", _ => []) { Session = _ => OpenIronMarch() });
-        IShellSession OpenTopo() => new TopoMapGame(
+        IShellSession OpenTopo(bool warMode = false) => new TopoMapGame(
             getHero: () => LabProbe.Hero is { } h ? new TopoHero(h.Name, h.Pos) : null,
             sampleHeight: HostAccess.SampleHeight,
             getBeacons: () =>
@@ -203,17 +280,33 @@ public sealed class NarkOSMod : IMod
                 foreach (var p in LabProbe.Players) all.Add(new TopoBeacon("", new Vector2(p.X, p.Z), TopoKind.Squad));
                 return all;
             },
-            getRoads: () => LabProbe.MapRoads);
-        shell.Add(new ShellProgram("map", "3D holographic voxel/mesh terrain map around your live position", _ => []) { Session = _ => OpenTopo() });
-        shell.Add(new ShellProgram("topo", "Alias for 'map' (3D holographic terrain map)", _ => []) { Session = _ => OpenTopo() });
-        if (host is null) Log("MeitouMoonscript did not answer: the shell runs its built-ins only");
-        else
+            getRoads: () => LabProbe.MapRoads,
+            getWar: () => NarkOrgBridge.WarState,
+            warMode: warMode,
+            getCaravans: Economy.SnapshotCaravans) { Picked = TakeSpot };
+        shell.Add(new ShellProgram("map", "3D holographic voxel/mesh terrain map around your live position", _ => []) { Session = _ => OpenTopo(false) });
+        shell.Add(new ShellProgram("topo", "Alias for 'map' (3D holographic terrain map)", _ => []) { Session = _ => OpenTopo(false) });
+        shell.Add(new ShellProgram("map3d", "3D war map: world terrain with Dustlife faction holds and sieges", _ => []) { Session = _ => OpenTopo(true) });
+        IShellSession OpenTacMap() => new TacMapGame(
+            getHero: () => LabProbe.Hero is { } h ? new TopoHero(h.Name, h.Pos) : null,
+            getBeacons: () =>
+            {
+                var all = new List<TopoBeacon>(LabProbe.MapSites);
+                foreach (var v in TerminalSystem.View) all.Add(new TopoBeacon(v.Name, new Vector2(v.Position.X, v.Position.Z), TopoKind.Terminal));
+                return all;
+            },
+            getRoads: () => LabProbe.MapRoads,
+            getUnits: () => LabProbe.SquadUnits,
+            getThreats: () => LabProbe.Threats,
+            getGameHour: () => LabProbe.GameHour);
+        shell.Add(new ShellProgram("tacmap", "2D phosphor tactical war-room radar (squads, threat heatmap, territory, rangefinder)", _ => []) { Session = _ => OpenTacMap() });
+        shell.Add(new ShellProgram("radar", "Alias for 'tacmap' (2D phosphor tactical war-room radar)", _ => []) { Session = _ => OpenTacMap() });
         {
             var runner = new ProgramRunner(host, context.Folder, Log, () => Compute.Budget(Cores), () => (ulong)Stopwatch.GetTimestamp(), NarkSave.Current) { Shell = shell };
             int n = 0;
             foreach (var p in runner.Load()) if (shell.Add(p)) n++;
             foreach (var p in ProgramRunner.Backdoors(() => Settings.Build == Build.NarkOS, m => Term.Shell.OpenMenu(m))) shell.Add(p);
-            Log($"programs: {n} loaded from programs\\ (MeitouMoonscript {host.HostVersion}, ScriptHost API {host.ApiVersion})");
+            Log($"programs: {n} loaded from programs\\ (built-in Meitou Lua host)");
         }
         shell.Pictures = PictureFiles.Load(context.Folder, Log);
         Log($"pictures: {shell.Pictures.Count} loaded from pictures\\");
@@ -223,7 +316,7 @@ public sealed class NarkOSMod : IMod
         context.AddSystem("pza.narkos.clock", _ => new ClockSystem(), SystemAnchor.End);
         try { context.AddFrame(HostAccess.Frame); }   // the host's numbers for sysmon and the maintenance programs
         catch (Exception e) when (e is not OutOfMemoryException) { Log("no AddFrame: sysmon reads only what NarkOS counts itself (" + e.GetType().Name + ")"); }
-        try { HostAccess.InstallCameraHook(context.Harmony); }
+        try { HostAccess.InstallCameraHook(context); }
         catch (Exception e) when (e is not OutOfMemoryException) { Log("cctv camera hook failed: " + e.GetType().Name); }
         try { CameraSweep.Install(context.Harmony); }
         catch (Exception e) when (e is not OutOfMemoryException) { Log("camera sweep hook failed: " + e.GetType().Name); }
@@ -239,29 +332,10 @@ public sealed class NarkOSMod : IMod
         context.AddDebugCommand(Strings.T("debug.toggle"), _ => { Toggle(); return Term.Power.ToString(); });
         context.AddDebugCommand(Strings.T("debug.demo"), _ => { Demo(); return "demo"; });
 
-        if (PzaUi.Install(context))
-        {
-            PzaUi.Log = l => Log("ui: " + l);
-            KeysWindow.Setup(Settings, Set);
-            if (Crt) BezelPanel.Setup(context.Folder);
-            if (Crt) MouseOnCrt.Install(context.Harmony);
-            PzaUi.Add(new PzaTinyButton("narkos")
-            {
-                Caption = () => Strings.T(Settings.Build == Build.OkranOS
-                    ? (Term.Power == Power.Off ? "tiny.okran.off" : "tiny.okran.on")
-                    : (Term.Power == Power.Off ? "tiny.off" : "tiny.on")),
-                Width = 150,
-                Visible = () => Settings.Button,
-                Click = Toggle,
-                LoadPlace = () => new Vector2((float)Settings.ButtonX, (float)Settings.ButtonY),
-                SavePlace = p => { Set(nameof(NarkSettings.ButtonX), Math.Round((double)p.X, 3)); Set(nameof(NarkSettings.ButtonY), Math.Round((double)p.Y, 3)); },
-            });
-            PzaUi.EachFrame = Frame;
-        }
-        else
-        {
-            Log("PZA's Meitou UI did not install: no button and no keyboard; the debug menu still switches the terminal");
-        }
+        if (Crt) BezelPanel.Setup(context.Folder);
+        if (Crt) MouseOnCrt.Install(context.Harmony);
+        context.AddUi(KeysWindow.Extension);
+        Log("native UI: registered (CRT input layer, bezel, draggable NARKOS button)");
     }
 
     /// <summary>The offline check's way in: a terminal and the drawing mode without a game (Initialize does this in play).</summary>
@@ -271,7 +345,7 @@ public sealed class NarkOSMod : IMod
         Crt = crt;
     }
 
-    public static void Set(string key, object value) => PzaSettings.Set(s_group, Settings, key, value);
+    public static void Set(string key, object value) => NarkSettingsStore.Set(s_group, Settings, key, value);
 
     static Flavour Flavour() => Settings.Build == Build.OkranOS ? Core.Flavour.OkranOS : Core.Flavour.NarkOS;
 
@@ -285,7 +359,7 @@ public sealed class NarkOSMod : IMod
     static List<Driver> Drivers()
     {
         static bool Has(string type, string asm) => ApiReader.FindLoaded(type, asm) is not null;
-        var list = new List<Driver> { new("pza.moonscript", "lua.host", true) };
+        var list = new List<Driver> { new("meitou.lua", "lua.host", true) };
         list.Add(new("pza.supplylines", "economy.read", Economy.Present));
         list.Add(new("pza.chronicle", "chronicle.read", Chronicle.Present));
         foreach (var (key, cap, id) in new[] { ("dustlife", "dustlife.read", "pza.dustlife"), ("composer", "composer.read", "pza.composer"), ("twr", "twr.read", "twr") })
@@ -294,14 +368,89 @@ public sealed class NarkOSMod : IMod
             list.Add(new(id, cap, Has(t.Type, t.Assembly)));
         }
         list.Add(new("pza.servicerecord", "squad.read", Has("PZA.ServiceRecord.Meitou.ServiceRecordApi", "PZAServiceRecord.Meitou")));
-        list.Add(new("pza.aircombat", "flak.read", Has("PZA.AirCombat.Meitou.AirCombatApi", "PZAAirCombat.Meitou")));
+        list.Add(new("pza.stobesfoundry", "flak.read",
+            Has("PZA.AirCombat.Meitou.FoundryApi", "PZAAirCombat.Meitou")
+            || Has("PZA.AirCombat.Meitou.AirCombatApi", "PZAAirCombat.Meitou")
+            || Has("PZA.StobesFoundry.Meitou.FoundryApi", "PZAStobesFoundry.Meitou")));
         return list;
     }
 
     // the AI Cores of the terminal in use (tracks the active built terminal live, or best built terminal when opened via quick button)
     static int s_cores = 1;
     static string? s_activeSite;
+    static readonly HashSet<string> s_knownTokens = new(StringComparer.OrdinalIgnoreCase);
+    static bool s_tokensSeeded;
+    static double s_relicToastTimer;
+    static double s_lastPlcTick;
     public static int Cores => LiveCores();
+
+    static void HandlePlcAction(PlcAction action, string summary)
+    {
+        Log(summary);
+        if (Term.Power == Power.On && Term.Shell.ActiveSession is null)
+            Term.Shell.Out.Add(summary, Ink.Bright);
+        switch (action)
+        {
+            case PlcAction.CloseGates:  _ = BaseControl.RunGate(s_context, ["close", "all"]).ToList(); break;
+            case PlcAction.OpenGates:   _ = BaseControl.RunGate(s_context, ["open", "all"]).ToList(); break;
+            case PlcAction.LockGates:   _ = BaseControl.RunGate(s_context, ["lock", "all"]).ToList(); break;
+            case PlcAction.UnlockGates: _ = BaseControl.RunGate(s_context, ["unlock", "all"]).ToList(); break;
+            case PlcAction.Alarm:       Play("beep"); break;
+        }
+    }
+
+    static void PollRelicMountToast(double dt)
+    {
+        if (s_relicToastTimer > 0)
+        {
+            s_relicToastTimer = Math.Max(0, s_relicToastTimer - dt);
+            if (s_relicToastTimer <= 0 && Term.Shell.Status.StartsWith("MOUNTED:", StringComparison.Ordinal))
+                Term.Shell.Status = "";
+        }
+        if (Term.Power != Power.On) return;
+        var auth = CurrentAuth();
+        if (!s_tokensSeeded)
+        {
+            s_knownTokens.Clear();
+            foreach (var t in auth.Tokens) s_knownTokens.Add(t);
+            s_tokensSeeded = true;
+            return;
+        }
+        string? newest = null;
+        foreach (var t in auth.Tokens)
+            if (s_knownTokens.Add(t)) newest = t;
+        // Remove tokens that were taken back out so re-slotting announces again
+        s_knownTokens.RemoveWhere(t => !auth.HasToken(t));
+        if (newest is not null)
+        {
+            string label = LoreArchive.TokenLabel(newest);
+            Play("beep");
+            Term.Shell.Out.Add($"RELIC BAY: MOUNTED '{label}' -- TIER 2 handshake_brother", Ink.Bright);
+            Term.Shell.Status = $"MOUNTED: {label.ToUpperInvariant()} // TIER 2";
+            s_relicToastTimer = 6.0;
+            Log($"relic mounted: {newest} ({label})");
+        }
+    }
+
+    /// <summary>Live operator authentication: Skeleton chassis OR slotted/carried Second Empire relics unlock Tier 2 (handshake_brother).</summary>
+    public static OperatorAuth CurrentAuth()
+    {
+        var toks = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var t in LabProbe.OperatorTokens) toks.Add(t);
+        var views = TerminalSystem.View;
+        if (s_activeSite is { } sid)
+        {
+            for (int i = 0; i < views.Count; i++)
+                if (views[i].Site == sid)
+                    foreach (var t in views[i].Tokens) toks.Add(t);
+        }
+        else
+        {
+            for (int i = 0; i < views.Count; i++)
+                foreach (var t in views[i].Tokens) toks.Add(t);
+        }
+        return new OperatorAuth(LabProbe.OperatorName, LabProbe.OperatorIsSkeleton, [.. toks.OrderBy(x => x, StringComparer.Ordinal)]);
+    }
 
     static int LiveCores()
     {
@@ -339,6 +488,7 @@ public sealed class NarkOSMod : IMod
     {
         context.AddSystem("pza.narkos.terminals", b => new TerminalSystem(b), SystemAnchor.End);
         context.AddUi(new TerminalMenu());
+        Admin.Register(context);
         Log(NetLink.Register(context) ? "multiplayer: registered (a joined player gets terminals, cameras, gates, wrist units; breaches paid by the server)"
             : "multiplayer: this Meitou has no networked mod API; single player only");
         context.AddDebugCommand(Strings.T("debug.place"), c =>
@@ -349,7 +499,7 @@ public sealed class NarkOSMod : IMod
             {
                 if (!NetLink.Registered) return NetLink.NotAvailable;
                 c.Enqueue(new NarkPlace(at, 2) { Tick = c.Tick });
-                return "asked the server (host only)";
+                return "asked the server (admins only)";
             }
             TerminalSystem.Ask((w, t) => t.PlaceForTest(w, at, sel, 2));
             return "asked";
@@ -363,12 +513,19 @@ public sealed class NarkOSMod : IMod
         if (wearers.Count == 0) return null;
         try
         {
-            foreach (var sel in PzaUi.SelectedCharacters())
+            foreach (var sel in HostAccess.SelectedCharacters())
                 for (int i = 0; i < wearers.Count; i++)
                     if (wearers[i].Slot == sel.Slot) return wearers[i];
         }
         catch (Exception e) when (e is not OutOfMemoryException) { }
         return wearers[0];
+    }
+
+    static IEnumerable<Line> RunFoundryExe()
+    {
+        if (FoundryBridge.ToggleDock())
+            return [new("FOUNDRY.EXE launched (Stobe's Foundry dock toggled).", Ink.Bright)];
+        return [new("foundry: PZA's Stobe's Foundry is not running.", Ink.Inverse)];
     }
 
     static IEnumerable<Line> RunWristStatus()
@@ -418,10 +575,48 @@ public sealed class NarkOSMod : IMod
         Term.Demo("ledger", "war");
     }
 
-    /// <summary>Every frame on the interface thread: advance the terminal, draw and pack its screen, play its sounds.</summary>
-    static void Frame()
+    /// <summary>Headless-only (PZA_NARKOS_DEMO=type): drives Meitou's live MyGuiScreenHost.TextInput + EditEnter to prove two typed lines run without clicking.</summary>
+    static void StepTypeTest()
     {
-        if (s_demoFile is not null && PzaUi.InGame && Environment.TickCount64 > s_demoLook)
+        if (--s_typeTestWait > 0) return;
+        var screens = HostAccess.FaithfulScreens();
+        if (screens is null) { Log("TYPE_TEST FAIL: FaithfulScreens not found"); s_typeTestStep = 0; return; }
+        switch (s_typeTestStep)
+        {
+            case 1:
+                Log($"TYPE_TEST step1: focus={screens.Focus} hasFocus={screens.HasKeyboardFocus} editing={HostAccess.UiEditing}");
+                screens.TextInput('x');
+                screens.EditEnter(false);
+                s_typeTestStep = 2;
+                s_typeTestWait = 4;
+                break;
+            case 2:
+                Log($"TYPE_TEST step2 (after boot skip): power={Term.Power} focus={screens.Focus} editing={HostAccess.UiEditing}");
+                foreach (char ch in "echo NARKOS_NATIVE_OK") screens.TextInput(ch);
+                screens.EditEnter(false);
+                s_typeTestStep = 3;
+                s_typeTestWait = 4;
+                break;
+            case 3:
+                Log($"TYPE_TEST step3 (after line 1 Enter, no click): focus={screens.Focus} editing={HostAccess.UiEditing}");
+                foreach (char ch in "echo SECOND_LINE_NO_CLICK") screens.TextInput(ch);
+                screens.EditEnter(false);
+                s_typeTestStep = 4;
+                s_typeTestWait = 4;
+                break;
+            case 4:
+                string txt = ScreenText();
+                bool ok = txt.Contains("NARKOS_NATIVE_OK") && txt.Contains("SECOND_LINE_NO_CLICK") && screens.HasKeyboardFocus;
+                Log($"TYPE_TEST {(ok ? "PASS" : "FAIL")}: focus={screens.Focus} editing={HostAccess.UiEditing}\n{txt}");
+                s_typeTestStep = 0;
+                break;
+        }
+    }
+
+    /// <summary>Every frame on the interface thread: advance the terminal, draw and pack its screen, play its sounds.</summary>
+    internal static void Frame()
+    {
+        if (s_demoFile is not null && HostAccess.InGame && Environment.TickCount64 > s_demoLook)
         {
             s_demoLook = Environment.TickCount64 + 250;
             if (File.Exists(s_demoFile))
@@ -429,7 +624,13 @@ public sealed class NarkOSMod : IMod
                 string what = File.ReadAllText(s_demoFile).Trim();
                 s_demoFile = null;
                 s_lastTick = -1;
-                if (what == "place" && HasTerminalApi())
+                if (what.StartsWith("place ", StringComparison.Ordinal) && HasTerminalApi() && LaunchControl.Coordinates(what[6..], out float px, out float pz))
+                {
+                    AskPlace(new Vector3(px, 0, pz));
+                    s_demoFile = Environment.GetEnvironmentVariable("PZA_NARKOS_DEMO");
+                    try { File.Delete(s_demoFile!); } catch (Exception) { }
+                }
+                else if (what == "place" && HasTerminalApi())
                 {
                     Log("PZA_NARKOS_DEMO: placing a finished terminal with 2 AI Cores beside the selected character (switch it on with 'go use')");
                     AskPlace();
@@ -447,6 +648,27 @@ public sealed class NarkOSMod : IMod
                     Log("PZA_NARKOS_DEMO: switching on the first finished terminal, as its right-click row does");
                     s_useWhenBuilt = true;
                 }
+                else if (what == "type")
+                {
+                    Log("PZA_NARKOS_DEMO: starting live native-UI typing proof (2 lines, no click between)");
+                    PowerOn();
+                    s_typeTestStep = 1;
+                    s_typeTestWait = 4;
+                }
+                else if (what == "map3d")
+                {
+                    Log("PZA_NARKOS_DEMO: opening map3d (war layer on at world zoom)");
+                    PowerOn();
+                    Term.SkipBoot();
+                    Term.Shell.Submit("map3d");
+                }
+                else if (what == "ruin")
+                {
+                    Log("PZA_NARKOS_DEMO: opening ruin (Second Empire Archive PSX-3D)");
+                    PowerOn();
+                    Term.SkipBoot();
+                    Term.Shell.Submit("ruin");
+                }
                 else
                 {
                     Log("PZA_NARKOS_DEMO: starting the boot demo");
@@ -454,7 +676,8 @@ public sealed class NarkOSMod : IMod
                 }
             }
         }
-        if (Interlocked.Exchange(ref s_worldFlag, 0) == 1) { Term.Shell.CloseSession(); Strike?.Reset(); }
+        if (s_typeTestStep > 0) StepTypeTest();
+        if (Interlocked.Exchange(ref s_worldFlag, 0) == 1) { Term.Shell.CloseSession(); Strike?.Reset(); s_tape.Stop(); s_knownTokens.Clear(); s_tokensSeeded = false; s_relicToastTimer = 0; TerminalSystem.ClearAsks(); }
         if (Strike is { } strike)
         {
             strike.Tick(Interlocked.Read(ref WorldTick));
@@ -481,11 +704,26 @@ public sealed class NarkOSMod : IMod
         }
         else s_lastTick = -1;
         HostAccess.CountFrame(dt, Interlocked.Read(ref WorldTick));
+        s_tape.Advance(dt);
+        PollRelicMountToast(dt);
+        if (now - s_lastPlcTick >= 1.0)
+        {
+            s_lastPlcTick = now;
+            LabProbe.TickPlc(now, HandlePlcAction);
+        }
+        if (Interlocked.Exchange(ref s_pendingDeskCmd, null) is { Length: > 0 } deskCmd && Term.Power == Power.On)
+        {
+            Term.Shell.CloseSession();
+            Term.Shell.Submit(deskCmd);
+        }
         var before = Term.Power;
         Term.Advance(dt);
         if (before != Power.Off && Term.Power == Power.Off)
         {
             KeysWindow.Close();
+            s_knownTokens.Clear();
+            s_tokensSeeded = false;
+            s_relicToastTimer = 0;
             Log("power off");
         }
         if (before == Power.Booting && Term.Power == Power.On)
@@ -597,6 +835,44 @@ public sealed class NarkOSMod : IMod
         catch (Exception e) when (e is not OutOfMemoryException) { Log($"sound {file}: {e.GetType().Name}"); }
     }
 
+    static MethodInfo? s_postWithHandle;
+    static bool s_postWithHandleLooked;
+
+    static void PlayTapeClip(string file)
+    {
+        if (!Settings.Sound || s_context is null || string.IsNullOrEmpty(file)) return;
+        StopTapeClip();
+        try
+        {
+            if (!s_postWithHandleLooked)
+            {
+                s_postWithHandleLooked = true;
+                s_postWithHandle = typeof(ModContext).GetMethods(BindingFlags.Public | BindingFlags.Instance)
+                    .FirstOrDefault(m => m.Name == "PostInterfaceSound" && m.GetParameters().Length == 4 && m.GetParameters()[1].IsOut);
+            }
+            if (s_postWithHandle is not null)
+            {
+                object?[] args = [file, null, null, null];
+                s_postWithHandle.Invoke(s_context, args);
+                s_tapeSoundHandle = args[1];
+                return;
+            }
+            s_context.PostInterfaceSound(file);
+        }
+        catch (Exception e) when (e is not OutOfMemoryException) { Log($"tape {file}: {e.GetType().Name}"); }
+    }
+
+    static void StopTapeClip()
+    {
+        var h = Interlocked.Exchange(ref s_tapeSoundHandle, null);
+        if (h is null) return;
+        try
+        {
+            h.GetType().GetMethod("Stop", [typeof(float)])?.Invoke(h, [0.15f]);
+        }
+        catch (Exception e) when (e is not OutOfMemoryException) { }
+    }
+
     // ---- the CRT pass (Meitou 0.24.1+): every member that names PostPass types stays out of line, so an older game never loads them ----
 
     /// <summary>Whether this Meitou has the post-pass API, asked by reflection so nothing of it is touched on an older game.</summary>
@@ -684,20 +960,23 @@ public sealed class NarkOSMod : IMod
     static readonly Vector4 LargePlace  = new(0.5f, 0.500f, 0.425f, 4f / 3f);   // large 85%-height CRT for pixel-art games
     public static Vector4 Place => s_largeScreen ? LargePlace : NormalPlace;
 
+    static readonly Vector4[] s_heatBuf = new Vector4[ThermalFlir.MaxSlots * 2];
+
     static void Prepare(PostPassFrame f)
     {
         Core.Tube t;
         Vector4[] text = s_text;
+        int picMode;
+        int cctvGrade;
+        float cctvStatic;
         lock (s_lock)
         {
             if (!s_powered) { f.Skip = true; return; }
             t = s_tube;
+            picMode = s_picMode;
+            cctvGrade = s_cctvGrade;
+            cctvStatic = s_cctvStatic;
             for (int i = 0; i < text.Length; i++) f.Set(CrtShader.TextNames[i], text[i]);
-            f.Set("uPicOn", s_picMode == 4
-                ? new Vector4(4f, s_cctvGrade, s_cctvStatic, 0f)
-                : s_picMode == 5
-                    ? new Vector4(5f, s_rgbaColor ? 1f : 0f, 0f, 0f)
-                    : new Vector4(s_picMode, 0, 0, 0));
             if (s_bindMethod is not null)
             {
                 if (s_postTex is null)
@@ -709,14 +988,29 @@ public sealed class NarkOSMod : IMod
                     s_bindMethod.Invoke(f, ["uFb", s_postTex]);
             }
             // the picture or framebuffer only when it changed (the program keeps a uniform's value), and once a second in case the pass was rebuilt
-            if (s_picMode is > 0 and < 4 && (s_picSerial != s_picSetSerial || Packs % 60 == 0))
+            if (picMode is > 0 and < 4 && (s_picSerial != s_picSetSerial || Packs % 60 == 0))
             {
-                int count = s_picMode >= 2 ? FrameBuffer.PackedVec4 : s_pic.Length;
+                int count = picMode >= 2 ? FrameBuffer.PackedVec4 : s_pic.Length;
                 for (int i = 0; i < count; i++) f.Set(CrtShader.PicNames[i], s_pic[i]);
                 s_picSetSerial = s_picSerial;
                 PicSets++;
             }
         }
+        int heatCount = 0;
+        if (picMode == 4 && cctvGrade >= 3 && f.HasScene)
+        {
+            heatCount = ThermalFlir.Project(ThermalProbe.Snapshot(), f.Eye, f.View, f.FieldOfView, f.Aspect, f.TopDown, s_heatBuf);
+            for (int i = 0; i < heatCount; i++)
+            {
+                f.Set(CrtShader.PicNames[i], s_heatBuf[i]);
+                f.Set(CrtShader.PicNames[ThermalFlir.MaxSlots + i], s_heatBuf[ThermalFlir.MaxSlots + i]);
+            }
+        }
+        f.Set("uPicOn", picMode == 4
+            ? new Vector4(4f, cctvGrade, cctvStatic, heatCount)
+            : picMode == 5
+                ? new Vector4(5f, s_rgbaColor ? 1f : 0f, 0f, 0f)
+                : new Vector4(picMode, 0, 0, 0));
         Packs++;
         float centreY = f.TopDown ? 1f - Place.Y : Place.Y;
         f.Set("uScreen", new Vector4(Place.X, centreY, Place.Z, Place.W));
@@ -738,6 +1032,7 @@ public sealed class ClockSystem : ITickSystem, IModSaveData
     public ClockSystem()
     {
         NarkSave.Current.Clear();                 // a fresh world: nothing kept
+        NetRules.SwitchedOff = false;
         LabProbe.ResetForNewWorld();
         BaseControl.Reset();
         NarkOSMod.WorldStarted();                 // a game open from the world before has nothing to do with this one (the interface thread closes it)

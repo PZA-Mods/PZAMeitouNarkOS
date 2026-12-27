@@ -1,11 +1,10 @@
-extern alias moon;
 // PZA's NarkOS: the door to PZA's Stobe's Foundry missile system. Author: PZA. Licence: GPLv3 or later.
 // Found by type name ("PZA.AirCombat.Meitou.MissileApi"), so neither mod needs the other installed. In a multiplayer game the launch
 // would have to be a command the server takes; until the Foundry has one, a joined player is told there is no launch system.
 using System.Numerics;
 using System.Reflection;
 using PZA.NarkOS.Core;
-using moon::PZA.Moonscript.Bridge;
+using PZA.Moonscript.Bridge;
 
 namespace PZA.NarkOS.Meitou;
 

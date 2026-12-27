@@ -16,7 +16,11 @@ using PZA.NarkOS.Core;
 namespace PZA.NarkOS.Meitou;
 
 /// <summary>One finished terminal as the menu and the boot read it.</summary>
-public sealed record TerminalView(string Site, string Name, int Cores, Vector3 Position, int Faction = -1);
+public sealed record TerminalView(string Site, string Name, int Cores, Vector3 Position, int Faction = -1)
+{
+    /// <summary>Hardware lore tokens slotted in this terminal's General Storage bay (Ashlands CPUs, extra AI Core, Bugmaster relics).</summary>
+    public string[] Tokens { get; init; } = [];
+}
 
 /// <summary>One NarkOS Security Camera snapped to a gate, wall or building light mount (Offline if damaged or unfinished).</summary>
 public sealed record CameraView(string Site, string Name, Vector3 Position, Quaternion Rotation, bool Offline = false, int Faction = -1);
@@ -34,7 +38,7 @@ public sealed class TerminalSystem(SystemBuildContext build) : ITickSystem, ISna
     public object? Publish(World world) => _net;
 
     void BuildNet() => _net = new NetView(s_view, s_cameras, [.. BaseControl.Gates], [.. BaseControl.Alerts], s_wristWearers, _players, _sitters)
-        { Breached = LabProbe.Drained() };
+        { Breached = LabProbe.Drained(), Off = NetRules.SwitchedOff, Chat = LabProbe.SnapshotChat() };
 
     /// <summary>The joined players' commands (NetCommands.cs): the server has already asked NetRules.Allow; they run on the next serial step.</summary>
     public void Inputs(World world, IReadOnlyList<SimCommand> commands)
@@ -42,8 +46,52 @@ public sealed class TerminalSystem(SystemBuildContext build) : ITickSystem, ISna
         foreach (var command in commands)
         {
             if (command is NarkBreach breach) Ask((w, t) => t.ServerBreach(w, breach));
+            else if (command is PzaAdminCommand admin) Ask((w, t) => t.ServerAdmin(w, admin));
             else if (command is NarkPlace place) Ask((w, t) => t.PlaceForTest(w, place.At, NetRules.SeatOf?.Invoke(w, place)?.Selected ?? [], place.Cores));
+            else if (command is NarkNetSend net) Ask((_, _) => LabProbe.ServerIngestNarkoNet(net));
         }
+    }
+
+    /// <summary>A joined admin's command (NetRules.Allow has checked who): run it and answer them.</summary>
+    void ServerAdmin(World world, PzaAdminCommand c)
+    {
+        var seat = NetRules.SeatOf?.Invoke(world, c);
+        foreach (var line in RunAdmin(c.Words, seat?.Identity is { Length: > 0 } id ? id : "server")) NetRules.Reply?.Invoke(world, c, line);
+    }
+
+    /// <summary>One admin subcommand on the world's own machine; the answer's lines. who goes into the log.</summary>
+    public IReadOnlyList<string> RunAdmin(string[] words, string who)
+    {
+        List<string> answer;
+        switch (words[0])
+        {
+            case "terminals" or "cameras" or "gates":
+                answer = Admin.List(words[0]);
+                break;
+            case "on" or "off":
+                NarkSave.Current.Set(Admin.OffKey, [(byte)(words[0] == "off" ? 1 : 0)]);
+                answer = [$"narkos: {words[0]} for this world (saved with it)"];
+                break;
+            case "reset" when words.Length == 2:
+                var off = NarkSave.Current.Get(Admin.OffKey);
+                NarkSave.Current.Clear();
+                if (off is not null) NarkSave.Current.Set(Admin.OffKey, off);
+                LabProbe.ResetForNewWorld();
+                answer = ["narkos: this world's lab pings, lockouts, drained labs and program progress are cleared"];
+                break;
+            case "reset":
+                answer = [Admin.Clears()];
+                break;
+            case "reload":
+                answer = [$"narkos: pza-admins.txt read, {Admin.Admins().Count} admin(s); NarkOS has no server-side settings"];
+                break;
+            default:
+                answer = [Admin.Status(false)];
+                break;
+        }
+        NarkOSMod.Log($"admin: {who} ran \"narkos {string.Join(' ', words)}\" -> {answer[0]}");
+        _next = 0;   // scan and publish again at once
+        return answer;
     }
 
     /// <summary>Pay a joined player's breach to their own seat: their selection, their faction's characters, their faction's terminal.</summary>
@@ -92,6 +140,7 @@ public sealed class TerminalSystem(SystemBuildContext build) : ITickSystem, ISna
     static volatile CameraView[] s_cameras = [];
     static volatile WristWearer[] s_wristWearers = [];
     static readonly ConcurrentQueue<Action<World, TerminalSystem>> s_asks = new();
+    public static void ClearAsks() { while (s_asks.TryDequeue(out _)) { } }
     public static IReadOnlyList<TerminalView> View => s_view;
     public static IReadOnlyList<CameraView> Cameras => s_cameras;
     public static IReadOnlyList<WristWearer> WristWearers => s_wristWearers;
@@ -134,6 +183,21 @@ public sealed class TerminalSystem(SystemBuildContext build) : ITickSystem, ISna
             try { a(world, this); }
             catch (Exception e) when (e is not OutOfMemoryException) { NarkOSMod.Log($"terminal: an ask failed ({e.GetType().Name}: {e.Message})"); }
             _next = 0;
+        }
+        NetRules.SwitchedOff = NarkSave.Current.Get(Admin.OffKey) is [1, ..];
+        if (NetRules.SwitchedOff)
+        {
+            if (world.Tick < _next) return;
+            _next = world.Tick + (long)MathF.Max(1, MathF.Round(1 / world.TickSeconds));
+            if (_stoolSitters.Count > 0) { StoolAsk = Off; _stoolSitters.Clear(); }
+            s_view = [];
+            s_cameras = [];
+            s_wristWearers = [];
+            _players = [];
+            _sitters = [];
+            BaseControl.Reset();
+            BuildNet();
+            return;
         }
         CasinoStool(world);
         if (world.Tick < _next) return;
@@ -208,11 +272,20 @@ public sealed class TerminalSystem(SystemBuildContext build) : ITickSystem, ISna
             if (site.Record == TerminalRecord)
             {
                 int cores = 0;
+                var toks = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 if (world.Machines.Find(site.Id)?.Storage is { } store)
+                {
                     foreach (var item in store.Items)
+                    {
                         if (item.Record == AiCore) cores += Math.Max(1, item.Quantity);
+                        if (LoreArchive.MatchToken(item.Record, item.Name) is { } tid && tid != "ai_core")
+                            toks.Add(tid);
+                    }
+                    // A 2nd+ AI Core in the bay frees a dedicated core for handshake_brother root decryption
+                    if (cores >= 2) toks.Add("ai_core");
+                }
                 string name = !string.IsNullOrWhiteSpace(site.CustomName) ? site.CustomName! : "outpost";
-                list.Add(new TerminalView(site.Id, name, cores, site.Position, site.Owner));
+                list.Add(new TerminalView(site.Id, name, cores, site.Position, site.Owner) { Tokens = toks.Count > 0 ? [.. toks] : [] });
             }
         }
         s_view = [.. list];
@@ -225,19 +298,22 @@ public sealed class TerminalSystem(SystemBuildContext build) : ITickSystem, ISna
         for (int s = 0; s < chars.HighWater; s++)
         {
             if (!chars.Next[s].Alive || chars.Cold(s) is not { IsPlayer: true } cold) continue;
-            players.Add(new PlayerView(s, string.IsNullOrWhiteSpace(cold.Name) ? "operator" : cold.Name, chars.Next[s].Position,
-                cold.Stats?[global::Meitou.Data.Gameplay.Bodies.StatsEnumerated.Science] ?? 0f, cold.Faction));
             var inv = cold.Inventory;
-            if (inv is null) continue;
             bool wearing = false;
-            foreach (var it in inv.Items)
+            var ptoks = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (inv is not null)
             {
-                if (it.Record == WristUnitRecord && string.Equals(it.Section, "belt", StringComparison.OrdinalIgnoreCase))
+                foreach (var it in inv.Items)
                 {
-                    wearing = true;
-                    break;
+                    if (it.Record == WristUnitRecord && string.Equals(it.Section, "belt", StringComparison.OrdinalIgnoreCase))
+                        wearing = true;
+                    if (LoreArchive.MatchToken(it.Record, it.Name) is { } tid)
+                        ptoks.Add(tid);
                 }
             }
+            players.Add(new PlayerView(s, string.IsNullOrWhiteSpace(cold.Name) ? "operator" : cold.Name, chars.Next[s].Position,
+                cold.Stats?[global::Meitou.Data.Gameplay.Bodies.StatsEnumerated.Science] ?? 0f, cold.Faction,
+                cold.Race is { IsRobot: true }, ptoks.Count > 0 ? [.. ptoks] : null));
             if (wearing)
                 wearers.Add(new WristWearer(s, string.IsNullOrWhiteSpace(cold.Name) ? "operator" : cold.Name, chars.Next[s].Position, cold.Faction));
         }
@@ -272,6 +348,7 @@ public sealed class TerminalSystem(SystemBuildContext build) : ITickSystem, ISna
     {
         string? record = isRuinedLab ? AiCore : _ancientBookRecord;
         string label = isRuinedLab ? "AI Core" : "Ancient Science Book";
+        if (NetRules.SwitchedOff) { report?.Invoke("NarkOS is switched off in this world ('narkos on')."); return false; }
         if (string.IsNullOrEmpty(record))
         {
             report?.Invoke($"Archive data decrypted (no physical {label} record found).");
@@ -285,7 +362,7 @@ public sealed class TerminalSystem(SystemBuildContext build) : ITickSystem, ISna
         try
         {
             var selected = new List<int>();
-            if (seat is null) selected.AddRange(PZA.MeitouUi.PzaUi.SelectedCharacters().Select(s => s.Slot));
+            if (seat is null) selected.AddRange(HostAccess.SelectedCharacters().Select(s => s.Slot));
             else foreach (var id in seat.Selected) if (chars.TryResolveNext(id, out int slot)) selected.Add(slot);
             foreach (int sel in selected)
             {

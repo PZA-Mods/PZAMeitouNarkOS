@@ -274,11 +274,63 @@ public static class CrtShader
                     vec3 rawRgb = texture(uImage, clamp(camUv, vec2(0.01), vec2(0.99))).rgb;
                     float luma = dot(rawRgb, vec3(0.299, 0.587, 0.114));
                     float contrast = clamp((luma - 0.06) * 1.32, 0.0, 1.25);
-                    vec3 graded = uPicOn.y < 0.5
-                        ? vec3(0.18, 1.05, 0.36) * contrast                                   // 0: Night-vision green phosphor
-                        : uPicOn.y < 1.5
-                            ? vec3(0.90, 0.94, 0.96) * contrast                               // 1: Crisp B&W security CCTV
-                            : mix(vec3(contrast), rawRgb * 1.15, 0.65);                       // 2: Washed retro color CCTV
+                    vec3 graded;
+                    if (uPicOn.y >= 2.5)
+                    {
+                        // 3 = WHOT (White-Hot FLIR), 4 = BHOT (Black-Hot FLIR)
+                        // Compress ambient terrain/sky into cool background range so warm bodies & engines pop cleanly!
+                        float ambient = 0.09 + clamp(luma, 0.0, 1.0) * 0.28;
+                        // Incandescent explosions/fire flashes (super-bright warm pixels) also register hot
+                        float flashHot = smoothstep(0.84, 1.0, max(rawRgb.r, max(rawRgb.g, rawRgb.b))) * 0.72;
+                        float heat = flashHot;
+                        int hCount = int(clamp(uPicOn.w + 0.5, 0.0, 48.0));
+                        for (int hi = 0; hi < 48; hi++)
+                        {
+                            if (hi >= hCount) break;
+                            vec4 ha = uPic[hi];       // xy = camUv, zw = radU, radV
+                            vec4 hb = uPic[48 + hi];  // x = temp, y = shape (1=humanoid), z = distNorm, w = coreOnly (1=Skeleton)
+                            vec2 d = (camUv - ha.xy) / max(ha.zw, vec2(0.002));
+                            float r2 = dot(d, d);
+                            if (r2 > 2.25) continue;
+                            float body;
+                            if (hb.w > 0.5)
+                            {
+                                // Skeleton: faint cool silhouette + concentrated warm CPU/reactor chest core
+                                float shell = exp(-r2 * 1.9) * 0.22;
+                                vec2 dc = (camUv - (ha.xy + vec2(0.0, ha.w * 0.15))) / max(ha.zw * 0.42, vec2(0.0015));
+                                float core = exp(-dot(dc, dc) * 2.4) * 0.78;
+                                body = (shell + core) * hb.x;
+                            }
+                            else if (hb.y > 0.5)
+                            {
+                                // Warm organic humanoid: crisp torso + hotter head/chest core
+                                float torso = smoothstep(1.35, 0.12, sqrt(r2));
+                                float core = exp(-r2 * 2.2) * 0.35;
+                                body = (torso * 0.78 + core) * hb.x;
+                            }
+                            else
+                            {
+                                // Prone body, animal, vehicle engine, or blast bloom
+                                body = exp(-r2 * 1.65) * hb.x;
+                            }
+                            // Subtle distance atmospheric attenuation
+                            body *= mix(1.0, 0.72, hb.z);
+                            heat = max(heat, body);
+                        }
+                        float therm = clamp(ambient + heat, 0.0, 1.0);
+                        // BHOT (grade 4) inverts polarity: hottest = jet black, coolest = bright silver-white
+                        float pol = uPicOn.y >= 3.5 ? (1.0 - therm) : therm;
+                        // Subtle military FLIR phosphor tint (cool slate shadows -> crisp white-hot highlights)
+                        graded = mix(vec3(0.04, 0.06, 0.08), vec3(0.98, 0.99, 1.0), smoothstep(0.02, 0.96, pol));
+                    }
+                    else
+                    {
+                        graded = uPicOn.y < 0.5
+                            ? vec3(0.18, 1.05, 0.36) * contrast                                   // 0: Night-vision green phosphor
+                            : uPicOn.y < 1.5
+                                ? vec3(0.90, 0.94, 0.96) * contrast                               // 1: Crisp B&W security CCTV
+                                : mix(vec3(contrast), rawRgb * 1.15, 0.65);                       // 2: Washed retro color CCTV
+                    }
                     float snow = hash(floor(fuv * vec2(180.0, 120.0)) + floor(uTime * 30.0));
                     graded = mix(graded, vec3(snow), clamp(0.06 + uPicOn.z * 0.88, 0.0, 0.96));
                     fbRgb = graded * uFx.x;

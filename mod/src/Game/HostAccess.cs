@@ -10,8 +10,10 @@ using System.Diagnostics;
 using System.Numerics;
 using System.Reflection;
 using HarmonyLib;
+using Meitou.Game.Host.Input;
 using Meitou.Game.Rendering.Frame;
 using Meitou.Modding;
+using Meitou.Simulation;
 
 namespace PZA.NarkOS.Meitou;
 
@@ -19,16 +21,70 @@ public static class HostAccess
 {
     const BindingFlags Any = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
     static object? s_host;
+    static volatile CharacterId[] s_selected = [];
+    static volatile bool s_inGame = true;
     public static bool HasHost => s_host is not null;
+    public static bool InGame { get => s_inGame; set => s_inGame = value; }
+    public static IReadOnlyList<CharacterId> SelectedCharacters() => s_selected;
     public static readonly List<string> Missing = [];
 
-    /// <summary>ModContext.AddFrame's callback: keep the host the frame carries (once).</summary>
+    /// <summary>ModContext.AddFrame's callback: keep the host, selected characters, title-screen state, pointer, and run NarkOS's per-frame work.</summary>
     public static void Frame(ModFrame f)
     {
-        if (s_host is not null) return;
-        s_host = typeof(ModFrame).GetField("_host", Any)?.GetValue(f);
-        NarkOSMod.Log(s_host is null ? "host: ModFrame._host not found (sysmon and debug read nothing)" : "host: reached the game host (" + s_host.GetType().Name + ")");
+        try { ReadFrame(f); }
+        catch (MissingMemberException) { }
+        if (s_host is null)
+        {
+            s_host = typeof(ModFrame).GetField("_host", Any)?.GetValue(f);
+            NarkOSMod.Log(s_host is null ? "host: ModFrame._host not found (sysmon and debug read nothing)" : "host: reached the game host (" + s_host.GetType().Name + ")");
+        }
+        NarkOSMod.Frame();
     }
+
+    static volatile bool s_shift;
+    static PropertyInfo? s_slowMod;
+
+    /// <summary>Shift held now: ModFrame.Shift OR PlayerInterface.SlowModifier (which GameLoop sets before UiKey swallows Shift for our text box).</summary>
+    public static bool Shift
+    {
+        get
+        {
+            if (s_shift) return true;
+            try { return s_ui is not null && s_slowMod?.GetValue(s_ui) is true; }
+            catch (Exception e) when (e is not OutOfMemoryException) { return false; }
+        }
+        set => s_shift = value;
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    static void ReadFrame(ModFrame f)
+    {
+        s_shift = f.Shift;
+        s_inGame = !f.TitleOpen;
+        var sel = f.Selected;
+        s_selected = sel.Count == 0 ? [] : [.. sel];
+        MouseOnCrt.Frame(f.Pointer, f.Held(MouseButton.Left));
+        if (s_ui is null)
+        {
+            s_ui = typeof(ModFrame).GetProperty("Ui", Any)?.GetValue(f);
+            s_slowMod = s_ui?.GetType().GetProperty("SlowModifier", Any);
+        }
+    }
+
+    static object? s_ui;   // the host's PlayerInterface: its ClipboardWrite is the game's own clipboard writer (as PZA's Map Coordinates uses it)
+
+    /// <summary>Put text on the clipboard; false when this Meitou gives no writer.</summary>
+    public static bool Copy(string text)
+    {
+        if (s_ui?.GetType().GetProperty("ClipboardWrite", Any)?.GetValue(s_ui) is not Action<string> write) return false;
+        write(text);
+        return true;
+    }
+
+    internal static global::Meitou.Game.Ui.MyGuiScreenHost? FaithfulScreens() =>
+        Get(s_ui, "FaithfulScreens") as global::Meitou.Game.Ui.MyGuiScreenHost;
+
+    internal static bool UiEditing => Get(s_ui, "UiEditing") is true;
 
     static object? Get(object? o, string name)
     {
@@ -300,21 +356,41 @@ public static class HostAccess
     static MethodInfo? s_groundAt;
     static bool s_groundLooked;
 
-    public static void InstallCameraHook(Harmony harmony)
+    sealed class CctvCameraModifier : ICameraModifier
     {
-        var gl = typeof(WorldCamera).Assembly.GetType("Meitou.Game.Host.GameLoop");
-        var m = gl is not null ? AccessTools.Method(gl, "PlaceSceneCameras") : null;
-        if (m is null) { NarkOSMod.Log("cctv camera hook: off (no GameLoop.PlaceSceneCameras)"); return; }
-        var post = new HarmonyMethod(typeof(HostAccess), nameof(PostPlaceSceneCameras)) { priority = Priority.Last };
-        harmony.Patch(m, postfix: post);
-        NarkOSMod.Log("cctv camera hook: on (GameLoop.PlaceSceneCameras, Priority.Last)");
+        // Negative priority + Exclusive = true: transient CCTV feed overrides WASD / Director's Kit cleanly.
+        public int Priority => -100;
+
+        public void ModifyCamera(ref CameraModifierContext context)
+        {
+            if (ActiveCctvPose is not CctvPose pose) return;
+            try
+            {
+                var wc = context.Camera;
+                float y = pose.TargetY ?? wc.Target.Y;
+                if (pose.TargetY is null && SampleHeight(pose.PivotXz.X, pose.PivotXz.Y) is { } gy)
+                    y = gy + 12f;
+                wc.Target = new Vector3(pose.PivotXz.X, y, pose.PivotXz.Y);
+                wc.Yaw = pose.Yaw;
+                wc.Pitch = pose.Pitch;
+                wc.Distance = pose.Distance;
+                context.Exclusive = true;
+            }
+            catch (Exception e) when (e is not OutOfMemoryException) { }
+        }
+    }
+
+    public static void InstallCameraHook(ModContext context)
+    {
+        context.AddCameraModifier(new CctvCameraModifier());
+        NarkOSMod.Log("cctv camera hook: on (public ModContext.AddCameraModifier, Priority -100 Exclusive)");
 
         // Suppress Meitou's Advanced building hover outline while CCTV is active so buildings don't glow through the blacked-out monitor
         var bs = typeof(WorldCamera).Assembly.GetType("Meitou.Game.Building.BuildingSelection");
         var om = bs is not null ? AccessTools.Method(bs, "OutlinedBuildings", [typeof(bool)]) : null;
         if (om is not null)
         {
-            harmony.Patch(om, prefix: new HarmonyMethod(typeof(HostAccess), nameof(PreOutlinedBuildings)));
+            context.Harmony.Patch(om, prefix: new HarmonyMethod(typeof(HostAccess), nameof(PreOutlinedBuildings)));
             NarkOSMod.Log("cctv outline suppress: on (BuildingSelection.OutlinedBuildings)");
         }
     }
@@ -344,34 +420,5 @@ public static class HostAccess
         }
         catch (Exception e) when (e is not OutOfMemoryException) { }
         return null;
-    }
-
-    static void PostPlaceSceneCameras()
-    {
-        if (ActiveCctvPose is not CctvPose pose || s_host is null) return;
-        try
-        {
-            if (Get(s_host, "Camera") is not WorldCamera wc) return;
-            float y = pose.TargetY ?? wc.Target.Y;
-            if (pose.TargetY is null)
-            {
-                var rig = Get(Get(s_host, "Session"), "Camera");
-                if (rig is not null)
-                {
-                    if (!s_groundLooked)
-                    {
-                        s_groundLooked = true;
-                        s_groundAt = rig.GetType().GetMethod("GroundAt", Any, [typeof(float), typeof(float)]);
-                    }
-                    if (s_groundAt?.Invoke(rig, [pose.PivotXz.X, pose.PivotXz.Y]) is float gy && float.IsFinite(gy))
-                        y = gy + 12f;
-                }
-            }
-            wc.Target = new Vector3(pose.PivotXz.X, y, pose.PivotXz.Y);
-            wc.Yaw = pose.Yaw;
-            wc.Pitch = pose.Pitch;
-            wc.Distance = pose.Distance;
-        }
-        catch (Exception e) when (e is not OutOfMemoryException) { }
     }
 }

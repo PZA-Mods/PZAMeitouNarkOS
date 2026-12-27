@@ -11,6 +11,7 @@ public sealed class SpriteSheet
     public int CellSize { get; }
     public int Cols => Width / CellSize;
     public int Rows => Height / CellSize;
+    public ReadOnlySpan<byte> Pixels => _rgba;
     readonly byte[] _rgba;
 
     public SpriteSheet(int width, int height, int cellSize, byte[] rgba)

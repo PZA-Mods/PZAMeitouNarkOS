@@ -10,7 +10,7 @@
 //   screen.pack   random cells through Pack / Unpack: exact, every float an integer below 2^20.
 //   terminal.run  the Terminal through power on / off, skips, demos and nasty frame times: the clock never runs backwards inside a state,
 //                 the power states follow each other as drawn in the storyboard.
-extern alias moon;
+// NarkOS fuzz harness. Author: PZA. Licence: GPLv3 or later.
 using PZA.MeitouUi.Fuzz;
 using PZA.NarkOS.Core;
 using PZA.NarkOS.Meitou;
@@ -38,6 +38,11 @@ static class Program
         new("session.click", 30000, SessionPickRule),
         new("trail", 250, TrailRule),
         new("save.read", 20000, SaveReadRule),
+        new("map3d.war", 400, Map3dWarRule),
+        new("lore.archive", 5000, LoreArchiveRule),
+        new("mail.save", 5000, MailSaveRule),
+        new("tape.deck", 3000, TapeDeckRule),
+        new("desk.launcher", 3000, DeskLauncherRule),
     ]);
 
     static readonly string[] s_errors = ["err.too-long", "err.word-long", "err.too-many-args", "err.too-many-commands", "err.bad-name", "err.control",
@@ -547,7 +552,7 @@ static class Program
 
     // ASHLANDS TRAIL, the real trail.lua through the real MeitouMoonscript host (copied beside the harness): random lines in every mode,
     // the game's own ~check after each, no Lua fault, the session never left open on a dead program
-    static readonly moon::PZA.Moonscript.HostMod s_luaHost = new();
+    static readonly LocalScriptHost s_luaHost = new("0.1.8", _ => { });
 
     /// <summary>The folder that holds programs	rail.lua: beside the harness, or in the build folder the harness runs a copy of.</summary>
     static string TrailFolder()
@@ -689,5 +694,168 @@ static class Program
         }
         if (pick == "q" && HasMarker(line, "q")) return;   // a "q  Save and quit" row: the whole row is the option
         fz.Expect(pick is "done" or "again" or "q" or "quit" && Shell.WordAt(line, col).Equals(pick, StringComparison.OrdinalIgnoreCase), $"pick '{pick}' is not the word under column {col} of '{PzaFuzzUi.Short(line)}'");
+    }
+
+    // map3d.war: Dustlife war layer fed hostile data (NaN/Inf/huge positions, null/empty holders, thousands of places, very long names, throwing callback).
+    static void Map3dWarRule(PzaFuzz fz)
+    {
+        bool useRgba = fz.Bool();
+        bool prevRgba = RgbaBuffer.Enabled;
+        RgbaBuffer.Enabled = useRgba;
+        try
+        {
+            int mode = fz.Below(6);
+            Func<TopoWarState> getWar;
+            if (mode == 0)
+            {
+                fz.Count("throwing");
+                getWar = () => throw new InvalidOperationException("bad dustlife");
+            }
+            else if (mode == 1)
+            {
+                fz.Count("missing");
+                getWar = () => TopoWarState.Unavailable;
+            }
+            else if (mode == 2)
+            {
+                fz.Count("inactive");
+                getWar = () => new TopoWarState(true, false, []);
+            }
+            else
+            {
+                int n = mode == 3 ? fz.Int(2000, 3500) : fz.Int(0, 80);
+                if (n >= 2000) fz.Count("thousands");
+                var places = new TopoWarPlace[n];
+                string[] kinds = ["base", "resource", "territory", "lair", "", "UNKNOWN_KIND"];
+                string[] holders = ["", "   ", "holy_nation", "united_cities", "shek_kingdom", new string('F', 600), "bad\0\n\t\rkey"];
+                for (int i = 0; i < n; i++)
+                {
+                    float x = fz.Below(7) switch
+                    {
+                        0 => float.NaN,
+                        1 => float.PositiveInfinity,
+                        2 => float.NegativeInfinity,
+                        3 => fz.Bool() ? 1e9f : -1e9f,
+                        _ => (float)fz.Int(-160000, 160000),
+                    };
+                    float z = fz.Below(7) switch
+                    {
+                        0 => float.NaN,
+                        1 => float.PositiveInfinity,
+                        2 => -1e9f,
+                        _ => (float)fz.Int(-160000, 160000),
+                    };
+                    string hk = fz.Pick(holders);
+                    string hn = fz.Below(5) == 0 ? new string('A', fz.Int(100, 600)) : hk;
+                    string name = fz.Below(5) == 0 ? new string('N', fz.Int(100, 500)) : "Place_" + i;
+                    places[i] = new TopoWarPlace("t" + i, "town:t" + i, name, fz.Pick(kinds), hk, hn, fz.Below(6) == 0, x, z);
+                }
+                getWar = () => new TopoWarState(true, true, places);
+            }
+
+            var map = new TopoMapGame(
+                getHero: () => new TopoHero("Beep", new System.Numerics.Vector3(0f, 1200f, 0f)),
+                sampleHeight: (_, _) => 1000f,
+                getWar: getWar,
+                warMode: true,
+                getCaravans: () => mode == 0 ? throw new InvalidOperationException("bad supply") : new TopoCaravanState(true, true, [new("uc", "A", "B", "food", 10, fz.Bool(), fz.Bool() ? float.NaN : 1000f, -2000f)]),
+                caravanMode: fz.Bool());
+            fz.Expect(map.WarLayer, "map3d starts with war layer on");
+            fz.Expect(map.WarHeldCount >= 0 && map.WarSiegeCount >= 0 && map.CaravanCount >= 0, "war/caravan counts non-negative");
+            var col0 = map.FactionColourOf("holy_nation");
+            map.Tick(0.1);
+            map.OnKey('g');
+            map.OnKey('t');
+            map.OnKey('t');
+            map.Tick(0.1);
+            fz.Expect(map.FactionColourOf("holy_nation") == col0, "faction colour stays stable for the session");
+        }
+        catch (Exception e)
+        {
+            fz.Expect(false, $"map3d.war threw {e.GetType().Name}: {e.Message}");
+        }
+        finally
+        {
+            RgbaBuffer.Enabled = prevRgba;
+        }
+    }
+
+    static void LoreArchiveRule(PzaFuzz fz)
+    {
+        var toks = new List<string>();
+        foreach (var t in LoreArchive.AllTokens)
+            if (fz.Chance(0.2)) toks.Add(t.Id);
+        var auth = new OperatorAuth(fz.Bool() ? "Beep" : fz.Text(80), fz.Bool(), toks);
+        string? matched = LoreArchive.MatchToken(fz.Text(40), fz.Text(80));
+        if (matched is not null)
+            fz.Expect(LoreArchive.AllTokens.Any(t => t.Id == matched), $"unknown token '{matched}'");
+        string[] queries = ["", "list", "tokens", "origin", "empires", "obedience", "stobe", "catlon", "dome1", "dome2", "dome3", "dome4", "arach", "bogus", fz.Text(40)];
+        var lines = LoreArchive.RunArchive(auth, [fz.Pick(queries)]).ToList();
+        fz.Expect(lines.Count > 0 && lines.All(l => l.Text.Length <= Screen.Cols), "RunArchive fits within screen width");
+        var who = LoreArchive.RunWhoAmI(auth).ToList();
+        fz.Expect(who.Count >= 3 && who.All(l => l.Text.Length <= Screen.Cols), "RunWhoAmI fits within screen width");
+    }
+
+    static void MailSaveRule(PzaFuzz fz)
+    {
+        var mb = new MailBox();
+        var auth = new OperatorAuth(fz.Text(40), fz.Bool(), fz.Bool() ? ["ai_core"] : []);
+        int ops = fz.Int(1, 10);
+        for (int i = 0; i < ops; i++)
+        {
+            switch (fz.Below(4))
+            {
+                case 0: mb.Run(auth, ["send", fz.Text(30), fz.Text(260)]).ToList(); break;
+                case 1: mb.Run(auth, ["read", fz.Int(-2, 70).ToString()]).ToList(); break;
+                case 2: mb.Run(auth, ["list"]).ToList(); break;
+                default: mb.Run(auth, ["clear"]).ToList(); break;
+            }
+        }
+        fz.Expect(mb.SentCount <= MailBox.MaxMessages, $"MailBox exceeded cap ({mb.SentCount})");
+        byte[] bytes = mb.SaveBytes();
+        var back = new MailBox();
+        fz.Expect(back.LoadBytes(bytes) && back.SentCount == mb.SentCount, "MailBox round-trip failed");
+        byte[] bad = fz.Below(3) switch
+        {
+            0 => bytes[..fz.Int(0, bytes.Length)],
+            1 => Enumerable.Range(0, fz.Int(0, 120)).Select(_ => (byte)fz.Int(0, 255)).ToArray(),
+            _ => [0x4D, 0x41, 0x49, 0x4C, 1, 0xFF, 0xFF, 0xFF, 0x7F],
+        };
+        try { back.LoadBytes(bad); }
+        catch (Exception e) { fz.Expect(false, $"MailBox.LoadBytes threw {e.GetType().Name}"); }
+        fz.Expect(back.SentCount <= MailBox.MaxMessages, "MailBox cap broken after hostile load");
+    }
+
+    static void TapeDeckRule(PzaFuzz fz)
+    {
+        var tp = new TapePlayer();
+        var auth = new OperatorAuth(fz.Text(30), fz.Bool(), fz.Bool() ? ["cpu_catlon"] : []);
+        string[] queries = ["", "list", "stop", "eject", "finch", "iyo", "catlon", "bogus", fz.Text(30)];
+        var lines = tp.RunCommand(auth, [fz.Pick(queries)]).ToList();
+        fz.Expect(lines.All(l => l.Text.Length <= Screen.Cols), "TapePlayer.RunCommand fits within screen width");
+        var j = fz.Pick(TapePlayer.Journals);
+        var sess = new TapeSession(tp, j, fz.Bool(), _ => { }, () => { });
+        var sc = new Screen();
+        for (int i = 0; i < 6; i++)
+        {
+            double dt = fz.Below(4) == 0 ? fz.Double() : fz.Range(0, 1.5);
+            tp.Advance(dt);
+            sess.Tick(dt);
+            sess.DrawOverlay(sc);
+        }
+        sess.OnKey(fz.Pick(new[] { 'b', 'q', 's', 'x', 'r', 'z' }));
+    }
+
+    static void DeskLauncherRule(PzaFuzz fz)
+    {
+        string? launched = null;
+        var auth = new OperatorAuth(fz.Text(24), fz.Bool(), fz.Bool() ? ["ai_core"] : []);
+        var desk = new DesktopSession(() => auth, cmd => launched = cmd);
+        desk.Hover(fz.Float(-1f, 2f), fz.Float(-1f, 2f));
+        desk.Tick(fz.Range(0, 0.5));
+        if (fz.Bool()) desk.OnMouseClick(fz.Float(-1.5f, 1.5f), fz.Float(-1.5f, 1.5f));
+        else desk.OnKey(fz.Pick(new[] { '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', 'a', 'c', 'w', 's', 'j', 'l', '\r', 'q', 'z' }));
+        if (launched is not null)
+            fz.Expect(DesktopSession.Tiles.Any(t => t.Command == launched), $"unexpected launch '{launched}'");
     }
 }

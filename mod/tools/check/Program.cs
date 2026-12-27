@@ -6,8 +6,7 @@
 //    pass sets is live in the SPIR-V, the last uText element too (a dropped name would be set into nothing).
 // 5. The font and the screen pack: every glyph and ink round-trips through the floats the shader reads.
 // 6. A whole boot, frame by frame at 60 fps, through the storyboard to the shell; then the shell's built-ins.
-// 7. The Lua programs through a real MeitouMoonscript IScriptHost: each loads, runs, and says "no signal" without the mod it reads.
-extern alias moon;
+// 7. The Lua programs through NarkOS's built-in LocalScriptHost: each loads, runs, and says "no signal" without the mod it reads.
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -43,7 +42,11 @@ static class P
         NetViewCheck();
         StrikeCheck();
         StrikePasteCheck();
+        DroneCheck();
+        MapPickCheck();
         UltimaCheck(dir);
+        LoreAndMailCheck(dir);
+        TapeDeckCheck(dir);
         Console.WriteLine(s_bad == 0 ? "RESULT: PASS" : $"RESULT: FAIL ({s_bad})");
         return s_bad == 0 ? 0 : 1;
     }
@@ -76,7 +79,7 @@ static class P
         Expect(entry is not null && entry.IsPublic && typeof(IMod).IsAssignableFrom(entry) && entry.GetConstructor(Type.EmptyTypes) is not null,
             $"entry {m.Entry} is a public IMod with a public parameterless constructor");
         string json = File.ReadAllText(Path.Combine(dir, "meitou.json"));
-        Expect(json.Contains("\"gameVersion\": \">=0.20.1\"") && json.Contains("\"pza.moonscript\""), "gameVersion >=0.20.1 (no cap), depends on pza.moonscript");
+        Expect(json.Contains("\"gameVersion\": \">=0.33.0\"") && !json.Contains("\"pza.moonscript\""), "gameVersion >=0.33.0 (no cap), zero pza.moonscript dependency");
         return m;
     }
 
@@ -255,11 +258,11 @@ static class P
     static void Programs(string dir)
     {
         Console.WriteLine("== Lua programs through MeitouMoonscript (IScriptHost v1, no game)");
-        var host = new moon::PZA.Moonscript.HostMod();
+        var host = new LocalScriptHost("0.1.8", _ => { });
         var log = new List<string>();
         var runner = new ProgramRunner(host, dir, log.Add);
         var progs = runner.Load().ToList();
-        Expect(progs.Select(p => p.Name).OrderBy(n => n).SequenceEqual(new[] { "history", "ledger", "news", "sysmon", "trail", "war" }), "programs: " + string.Join(", ", progs.Select(p => p.Name)));
+        Expect(progs.Select(p => p.Name).OrderBy(n => n).SequenceEqual(new[] { "flak", "history", "ledger", "news", "roster", "sysmon", "trail", "war" }), "programs: " + string.Join(", ", progs.Select(p => p.Name)));
         progs.RemoveAll(p => p.Name == "trail");   // an interactive game: TrailCheck plays it
         var sm = progs.First(p => p.Name == "sysmon").Run([]).ToList();
         string smText = string.Join(" | ", sm.Select(l => l.Text));
@@ -332,7 +335,7 @@ static class P
         File.WriteAllText(Path.Combine(tmp, "programs", "counter.lua"), SessionLua);
         try
         {
-            var host = new moon::PZA.Moonscript.HostMod();
+            var host = new LocalScriptHost("0.1.8", _ => { });
             var log = new List<string>();
             var shell = new Shell(Flavour.NarkOS);
             shell.Pictures = new Dictionary<string, Picture> { ["recruit_agnu"] = new Picture("recruit_agnu") };
@@ -449,7 +452,7 @@ end
     static void TrailCheck(string dir)
     {
         Console.WriteLine("== ASHLANDS TRAIL (trail.lua) through MeitouMoonscript");
-        var host = new moon::PZA.Moonscript.HostMod();
+        var host = new LocalScriptHost("0.1.8", _ => { });
         var log = new List<string>();
         ulong seed = 1;
         Shell Fresh(IProgramSaves? saves = null)
@@ -619,110 +622,146 @@ end
         public void Set(string name, byte[] data) => _d[name] = data;
     }
 
-    static UiBindings BindFor(MyGuiScreenHost host, string id)
-    {
-        var b = new UiBindings();
-        foreach (var w in Walk(host.Layout(id).Widgets).Where(w => w.Type == "Button" && !w.Properties.ContainsKey("TemplateEvent"))) b.Disabled.Add(w.Name);
-        PZA.MeitouUi.PzaUi.Windows.FirstOrDefault(x => x.Id == id)?.ApplyBind(b);
-        return b;
-    }
-
-    static IEnumerable<MyGuiWidget> Walk(IEnumerable<MyGuiWidget> ws)
-    {
-        foreach (var w in ws) { yield return w; foreach (var c in Walk(w.Children)) yield return c; }
-    }
-
-    /// <summary>8. Typing on the CRT (user 2026-12-05: "what we see on boot is also how we can type"): on a real MyGuiScreenHost with Kenshi's
-    /// own resources, the invisible box over the glass takes the keyboard when the terminal switches on; what is typed (the same call the
-    /// real keyboard and the controller's on-screen keyboard use, MyGuiScreenHost.TextInput) shows on the CRT's own prompt line; Enter runs
-    /// it and keeps the keyboard; a click on the screen gives the keyboard back; the knob skips the boot and the LED switches it off.</summary>
+    /// <summary>8. Typing on the CRT through Meitou's native UI (IUiExtension + UiHost + MyGuiScreenHost):
+    /// the invisible UiNodeKind.TextBox (Opacity 0) over the glass takes the keyboard when the terminal switches on; typing (MyGuiScreenHost.TextInput,
+    /// the same call used by the keyboard and WASD's on-screen keyboard) shows on the CRT prompt; Enter (EditEnter -> UiEventKind.Submit) runs it
+    /// and re-acquires focus automatically so a second line can be typed without clicking; a click on the glass gives focus back and runs clicked
+    /// items via MouseOnCrt; SKIP/POWER buttons, BezelPanel alignment, draggable NARKOS button, and flat-screen window all work.</summary>
     static void Typing()
     {
-        Console.WriteLine("== typing on the CRT (a real MyGuiScreenHost, Kenshi's resources)");
+        Console.WriteLine("== typing on the CRT (native UiHost + MyGuiScreenHost, Kenshi's resources)");
         string kenshi = Environment.GetEnvironmentVariable("PZA_KENSHI") is { Length: > 0 } k ? k : @"C:\Program Files (x86)\Steam\steamapps\common\Kenshi";
         if (!Directory.Exists(Path.Combine(kenshi, "data", "gui"))) { Expect(false, "Kenshi's data\\gui not found at " + kenshi + " (set PZA_KENSHI)"); return; }
         var shell = new Shell(Flavour.NarkOS);
         var term = new Terminal(shell, () => BootPlan.Build(Flavour.NarkOS, [new("pza.moonscript", "lua.host", true)]));
         NarkOSMod.ForCheck(term, crt: true);
-        KeysWindow.Setup(new NarkSettings(), (_, _) => { });
-        // Regression guard: another panel (like BezelPanel or a tiny button) opened ABOVE KeysWindow must not break Enter on edIn
-        var above = new PZA.MeitouUi.PzaWindow("pza.narkos.test.above", () =>
-            "<MyGUI type=\"Layout\"><Widget type=\"Widget\" skin=\"PanelEmpty\" position_real=\"0 0 1 1\" layer=\"Back\" name=\"Root\"><Property key=\"NeedMouse\" value=\"false\"/></Widget></MyGUI>") { Panel = true };
-        PZA.MeitouUi.PzaUi.Add(above);
+        HostAccess.InGame = true;
         var harmony = new HarmonyLib.Harmony("pza.narkos.check.ui");
-        Expect(PZA.MeitouUi.PzaUi.Install(harmony), "PzaUi.Install: the window patches apply");
         MouseOnCrt.Install(harmony);
+
         var files = Directory.EnumerateFiles(Path.Combine(kenshi, "data", "gui"), "*", SearchOption.AllDirectories)
             .GroupBy(f => Path.GetFileName(f), StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
         var res = MyGuiResources.Load("kenshi_init.xml", n => files.GetValueOrDefault(Path.GetFileName(n)), "kenshi_fonts.xml");
         var host = new MyGuiScreenHost(res);
+        var uiHost = new UiHost();
+        using var uiReg = uiHost.Register(KeysWindow.Extension);
+        host.Activated += e => uiHost.DispatchText(e);
+
         const int W = 1920, H = 1080;
         var screen = new Screen();
-        IReadOnlyList<UiControl> Arrange() => host.Arrange(W, H, id => BindFor(host, id)).Single(f => f.Id == KeysWindow.Id).Controls;
-        void Frame() { PZA.MeitouUi.PzaUi.Frame(host, W, H); Arrange(); term.Advance(1.0 / 30); }
+        List<UiControl> lastControls = [];
+        List<UiControl> Arrange()
+        {
+            var slots = new Dictionary<string, UiRect> { [UiSlots.Overlay] = new(0, 0, W, H) };
+            lastControls = uiHost.Arrange(UiMode.Faithful, W, H, new UiBindings(), slots).ToList();
+            host.ArrangeOverlayEdits(lastControls);
+            return lastControls;
+        }
+        void Frame() { Arrange(); term.Advance(1.0 / 30); }
         void Frames(int n) { for (int i = 0; i < n; i++) Frame(); }
         UiControl Ctl(string name) => Arrange().First(x => x.Name == name);
         System.Numerics.Vector2 Mid(UiControl x) => new(x.Bounds.X + x.Bounds.Width / 2, x.Bounds.Y + x.Bounds.Height / 2);
+        void ClickOverlay(System.Numerics.Vector2 p)
+        {
+            var controls = Arrange();
+            var c = MyGuiPresentation.HitTest(controls, p.X, p.Y);
+            if (c is null) { host.Blur(); return; }
+            if (host.PressOverlayEdit(c, p)) return;
+            host.Blur();
+            uiHost.Press(c, p);
+            uiHost.PointerUp(p);
+        }
         string PromptRow() { term.Draw(screen); return screen.Text().Split('\n')[Screen.Rows - 1]; }
+
+        // Title screen check: button and overlay hidden when !InGame
+        HostAccess.InGame = false;
+        Expect(Arrange().Count == 0, "on the title screen (!InGame), the NARKOS button and terminal overlay are hidden");
+        HostAccess.InGame = true;
+        Expect(Arrange().Any(c => c.Name == KeysWindow.ButtonId), "in game, the NARKOS button shows on UiSlots.Overlay");
+
+        // Dragging the NARKOS button updates ButtonX / ButtonY; clicking toggles the terminal
+        var btn = Ctl(KeysWindow.ButtonId);
+        var btnMid = Mid(btn);
+        uiHost.Press(btn, btnMid);
+        uiHost.PointerMove(new(btnMid.X - 100, btnMid.Y + 40));
+        uiHost.PointerUp(new(btnMid.X - 100, btnMid.Y + 40));
+        Frames(1);
+        var btnMoved = Ctl(KeysWindow.ButtonId);
+        Expect(MathF.Abs(btnMoved.Bounds.X - (btn.Bounds.X - 100)) < 3 && MathF.Abs(btnMoved.Bounds.Y - (btn.Bounds.Y + 40)) < 3,
+            $"NARKOS button drags and keeps its new place ({btn.Bounds.X:0},{btn.Bounds.Y:0} -> {btnMoved.Bounds.X:0},{btnMoved.Bounds.Y:0})");
 
         term.PowerOn();
         KeysWindow.Open();
-        above.Open();
-        KeysWindow.WantFocus();
-        Frames(4);
-        Expect(host.IsRegistered(KeysWindow.Id) && host.IsOpen(KeysWindow.Id), "the input layer registers and opens with the terminal");
-        Expect(host.HasKeyboardFocus && host.Focus is { Screen: KeysWindow.Id, Widget: "edIn" },
-            "switching on gives the hidden box over the glass the keyboard (HasKeyboardFocus = UiEditing: game keys and WASD stand down)");
-        var edit = Ctl("edIn");
+        Frames(3);
+        Expect(host.HasKeyboardFocus && host.Focus is { Screen: MyGuiScreenHost.OverlayScreen, Widget: KeysWindow.EditId },
+            "switching on gives the hidden native TextBox over the glass the keyboard (HasKeyboardFocus = UiEditing: game keys and WASD stand down)");
+        var edit = Ctl(KeysWindow.EditId);
         var glass = KeysWindow.GlassRect(W, H);
         Expect(MathF.Abs(edit.Bounds.X - glass.X) < 2 && MathF.Abs(edit.Bounds.Width - glass.Width) < 2 && MathF.Abs(edit.Bounds.Height - glass.Height) < 2,
-            $"the box covers the glass ({edit.Bounds.X:0},{edit.Bounds.Y:0} {edit.Bounds.Width:0}x{edit.Bounds.Height:0}; glass {glass.X:0},{glass.Y:0} {glass.Width:0}x{glass.Height:0})");
-        Expect(Walk(host.Layout(KeysWindow.Id).Widgets).Where(w => w.Name is "edIn" or "btnEnter" or "btnSkip" or "btnPower")
-            .All(w => w.Properties.TryGetValue("Alpha", out var a) && a == "0"), "the box and the knobs draw nothing (Alpha 0): only the CRT is seen");
+            $"the TextBox covers the glass ({edit.Bounds.X:0},{edit.Bounds.Y:0} {edit.Bounds.Width:0}x{edit.Bounds.Height:0}; glass {glass.X:0},{glass.Y:0} {glass.Width:0}x{glass.Height:0})");
+        Expect(new[] { KeysWindow.EditId, KeysWindow.SkipId, KeysWindow.PowerId }
+            .All(n => Ctl(n).Properties.TryGetValue("Alpha", out var a) && a == "0"),
+            "the TextBox and knobs have Opacity 0 (Alpha 0): nothing drawn over the CRT");
 
+        // Any key during boot skips POST
         host.TextInput('x');
         Frames(2);
         Expect(term.Power == Power.On, "a key during the POST skips to the prompt");
         host.EditEnter(false);
         Frames(2);
+
+        // Type first line and press Enter (UiEventKind.Submit)
         foreach (char ch in "echo Narko sees ALL; ledger") host.TextInput(ch);
         Frames(2);
         string row = PromptRow();
         Expect(shell.Input == "echo Narko sees ALL; ledger" && row.Contains("root@outpost:~$ echo Narko sees ALL; ledger"),
             $"what is typed shows on the CRT's own prompt line, letters, capitals and marks as typed: '{row.TrimEnd()}'");
         host.EditEnter(false);
-        Frames(3);
+        Frames(2);
         term.Draw(screen);
         string text = screen.Text();
-        Expect(text.Contains("Narko sees ALL") && text.Contains("ledger: no such program") && shell.Input == "", "Enter runs the line on the CRT and empties the prompt");
-        Expect(host.HasKeyboardFocus && host.Focus is { Screen: KeysWindow.Id, Widget: "edIn" }, "after Enter the box keeps the keyboard (type the next line at once)");
+        Expect(text.Contains("Narko sees ALL") && text.Contains("ledger: no such program") && shell.Input == "", "Enter (UiEventKind.Submit) runs the line on the CRT and empties the prompt");
+        Expect(host.HasKeyboardFocus && host.Focus is { Screen: MyGuiScreenHost.OverlayScreen, Widget: KeysWindow.EditId },
+            "after Enter the TextBox re-acquires the keyboard automatically (type the next line without clicking)");
+
+        // Type second line immediately without clicking
+        foreach (char ch in "echo second line") host.TextInput(ch);
+        host.EditEnter(false);
+        Frames(2);
+        term.Draw(screen);
+        Expect(screen.Text().Contains("second line"), "second line typed immediately after Enter runs without clicking");
+
+        // Blur and click glass to restore focus
         host.Blur();
         Frames(2);
         Expect(!host.HasKeyboardFocus, "clicking away gives the keyboard back to the game");
-        PZA.MeitouUi.PzaCheckInput.Click(host, Mid(Ctl("edIn"))); Frames(2);
-        Expect(host.HasKeyboardFocus && host.Focus is { Screen: KeysWindow.Id, Widget: "edIn" }, "a click on the screen gives the terminal the keyboard again");
+        ClickOverlay(Mid(Ctl(KeysWindow.EditId))); Frames(2);
+        Expect(host.HasKeyboardFocus && host.Focus is { Screen: MyGuiScreenHost.OverlayScreen, Widget: KeysWindow.EditId },
+            "a click on the screen gives the terminal the keyboard again");
         foreach (char ch in "help") host.TextInput(ch);
         Frames(1);
         Expect(PromptRow().Contains("$ help"), "typing after the click lands on the prompt again");
-        PZA.MeitouUi.PzaCheckInput.Click(host, Mid(Ctl("btnPower"))); Frames(1);
+
+        // POWER LED button switches off
+        ClickOverlay(Mid(Ctl(KeysWindow.PowerId))); Frames(1);
         Expect(term.Power is Power.ShuttingDown or Power.Off, $"the bezel's LED is POWER: the terminal switches off ({term.Power})");
         Frames(30);
         Expect(term.Power == Power.Off, "the picture collapses and the terminal is off");
-        term.PowerOn(); KeysWindow.Open(); KeysWindow.WantFocus(); Frames(3);
-        PZA.MeitouUi.PzaCheckInput.Click(host, Mid(Ctl("btnSkip"))); Frames(2);
-        Expect(term.Power == Power.On, "the bezel's first knob is SKIP: the boot jumps to the prompt");
-        Expect(host.GetOffset(KeysWindow.Id) == System.Numerics.Vector2.Zero,
-            "the input layer sits at 0,0 although a keyboard place is saved (the 2026-12-05 game opened it at 1421,-432: Enter and the LED missed)");
 
-        // the mouse on the CRT (user 2026-12-05: "my mouse should work on all the items on the terminal")
-        System.Numerics.Vector2? PixelOf(int col, int row)
+        // SKIP knob skips boot
+        term.PowerOn(); KeysWindow.Open(); Frames(3);
+        ClickOverlay(Mid(Ctl(KeysWindow.SkipId))); Frames(2);
+        Expect(term.Power == Power.On, "the bezel's first knob is SKIP: the boot jumps to the prompt");
+
+        // Mouse on the CRT (clicking commands and menu rows on the glass)
+        System.Numerics.Vector2? PixelOf(int col, int rowIdx)
         {
             var g = KeysWindow.GlassRect(W, H);
             for (float y = g.Y + 1; y < g.Y + g.Height - 1; y += 1)
                 for (float x = g.X + 1; x < g.X + g.Width - 1; x += 1)
                 {
                     float gx = (x - (g.X + g.Width / 2)) / (g.Width / 2), gy = (y - (g.Y + g.Height / 2)) / (g.Height / 2);
-                    if (CrtMap.CellAt(gx, gy, 0.11f) is { } c && c.Col == col && c.Row == row) return new(x + 0.5f, y + 0.5f);
+                    if (CrtMap.CellAt(gx, gy, 0.11f) is { } c && c.Col == col && c.Row == rowIdx) return new(x + 0.5f, y + 0.5f);
                 }
             return null;
         }
@@ -736,7 +775,7 @@ end
         bool ClickAt((int Col, int Row)? cell)
         {
             if (cell is not { } c || PixelOf(c.Col, c.Row) is not { } px) return false;
-            PZA.MeitouUi.PzaCheckInput.Click(host, px); Frames(2);
+            ClickOverlay(px); Frames(2);
             return true;
         }
         foreach (char ch in "help") host.TextInput(ch);
@@ -746,7 +785,7 @@ end
         long ranBefore = MouseOnCrt.Ran;
         Expect(ClickAt(lsAt is { } l ? (l.Col + 1, l.Row) : null) && MouseOnCrt.Ran == ranBefore + 1 && Find("$ ls") is not null,
             $"a click on 'ls' in help's list runs ls (cell {lsAt}, ran {MouseOnCrt.Ran - ranBefore})");
-        Expect(host.HasKeyboardFocus && host.Focus is { Screen: KeysWindow.Id, Widget: "edIn" }, "after a click the box keeps the keyboard");
+        Expect(host.HasKeyboardFocus && host.Focus is { Screen: MyGuiScreenHost.OverlayScreen, Widget: KeysWindow.EditId }, "after a click the box keeps the keyboard");
         var menu = new Menu("maint", () => [new("1", "Alpha row", ""), new("2", "Beta row", "")], (i, _) => "ran " + i.Key);
         shell.OpenMenu(menu); Frames(2);
         var beta = Find("Beta row");
@@ -755,8 +794,19 @@ end
         Expect(ClickAt(quit) && shell.ActiveMenu is null, "a click on the footer's q leaves the menu");
         ranBefore = MouseOnCrt.Ran;
         Expect(ClickAt((0, 0)) || MouseOnCrt.Ran == ranBefore, "a click on the status bar runs nothing");
-        PZA.MeitouUi.PzaCheckInput.Click(host, Mid(Ctl("btnPower"))); Frames(1);
+        ClickOverlay(Mid(Ctl(KeysWindow.PowerId))); Frames(1);
         Expect(term.Power is Power.ShuttingDown or Power.Off, "the bezel's LED still switches it off after the clicks");
+
+        // Flat-screen fallback window (Meitou without post passes)
+        NarkOSMod.ForCheck(term, crt: false);
+        KeysWindow.FlatText = screen;
+        term.PowerOn(); KeysWindow.Open(); Frames(3);
+        Expect(Arrange().Any(c => c.Name == KeysWindow.Id + ".win") && Arrange().Any(c => c.Name == KeysWindow.Id + ".helpBtn"),
+            "flat-screen fallback builds native window with '?' help button");
+        ClickOverlay(Mid(Ctl(KeysWindow.Id + ".helpBtn"))); Frames(1);
+        Expect(Arrange().Any(c => c.Name == KeysWindow.Id + ".helpScroll"), "flat-screen '?' opens wrapped help page inside the window");
+        KeysWindow.Close();
+        NarkOSMod.ForCheck(term, crt: true);
     }
 
     static void Psx3DCheck(string dir)
@@ -821,6 +871,18 @@ end
         shell.TickSession(1.0 / 30);
         shell.Draw(sc, true);
         Expect(sc.Text().Contains("WIREFRAME"), "F toggles wireframe diagnostic mode");
+
+        if (Environment.GetEnvironmentVariable("PZA_RUIN_DUMP") is { Length: > 0 } ruinDump)
+        {
+            bool prev = RgbaBuffer.Enabled;
+            RgbaBuffer.Enabled = true;
+            var r1 = new RuinGame();
+            r1.Tick(0.8);
+            File.WriteAllBytes(Path.Combine(ruinDump, "ruin_spider.rgba"), r1.RgbaFrame!.RawBytes);
+            for (int k = 0; k < 24; k++) { r1.OnKey('w'); r1.Tick(0.05); }
+            File.WriteAllBytes(Path.Combine(ruinDump, "ruin_legion.rgba"), r1.RgbaFrame!.RawBytes);
+            RgbaBuffer.Enabled = prev;
+        }
 
         shell.RealtimeKey('q');
         Expect(shell.ActiveSession is null, "Q leaves the 3D session cleanly");
@@ -1007,8 +1069,99 @@ end
         bool guest = PZA.NarkOS.Meitou.NetRules.Allow(null!, place);
         who = 0;
         bool host = PZA.NarkOS.Meitou.NetRules.Allow(null!, place);
+        var words = PZA.NarkOS.Core.AdminText.Parse(["Reset", "--YES"]);
+        Expect(words is ["reset", "--yes"] && PZA.NarkOS.Core.AdminText.Parse([]) is ["help"] && PZA.NarkOS.Core.AdminText.Parse(["reset", "now"]) is null
+               && PZA.NarkOS.Core.AdminText.Parse(["delete"]) is null && !PZA.NarkOS.Core.AdminText.IsAdminOnly("status") && PZA.NarkOS.Core.AdminText.IsAdminOnly("off"),
+            "admin: the subcommands parse; help and status are anyone's, the rest admin only");
+        Expect(PZA.NarkOS.Core.AdminText.Admins("# list\r\n key_ab # me\r\n\r\nsteam_1\n").SetEquals(["key_ab", "steam_1"]), "admin: pza-admins.txt takes comments and blank lines");
+        var admin = new PZA.NarkOS.Meitou.PzaAdminCommand(["reset", "--yes"]) { Tick = 44 };
+        Expect(Wire(admin.Write, r => PZA.NarkOS.Meitou.PzaAdminCommand.Read(r, 44)).Words.SequenceEqual(admin.Words)
+               && Refused(() => Wire(new PZA.NarkOS.Meitou.PzaAdminCommand(["shutdown"]) { Tick = 0 }.Write, r => PZA.NarkOS.Meitou.PzaAdminCommand.Read(r, 0))),
+            "admin: the command comes off the wire as it went on, and an unknown one is refused");
+        var answers = new List<string>();
+        PZA.NarkOS.Meitou.NetRules.Reply = (_, _, line) => answers.Add(line);
+        PZA.NarkOS.Meitou.NetRules.SeatOf = (_, _) => new PZA.NarkOS.Meitou.SeatInfo(2, 7, [], "key_not_listed_in_any_file");
+        Expect(!PZA.NarkOS.Meitou.NetRules.Allow(null!, admin) && answers is [var no] && no.Contains("not on this server"),
+            "admin: a player who is not on pza-admins.txt is refused and told");
+        PZA.NarkOS.Meitou.NetRules.Reply = null;
+        PZA.NarkOS.Meitou.NetRules.SeatOf = (_, _) => new PZA.NarkOS.Meitou.SeatInfo(0, 7, []);
+        Expect(PZA.NarkOS.Meitou.NetRules.Allow(null!, admin), "admin: the host's seat is allowed");
         PZA.NarkOS.Meitou.NetRules.SeatOf = null;
         Expect(!guest && host && !PZA.NarkOS.Meitou.NetRules.Allow(null!, place), "multiplayer: only the host's seat may place a test terminal");
+    }
+
+    // Shift+click on the CRT map: a place of the picture back to its world point
+    static void MapPickCheck()
+    {
+        var map = new PZA.NarkOS.Core.TopoMapGame(getHero: () => new PZA.NarkOS.Core.TopoHero("Beep", new System.Numerics.Vector3(-56000f, 100f, -13000f)),
+            sampleHeight: (x, z) => 100f);
+        string got = "";
+        map.Picked = at => got = PZA.NarkOS.Core.MapPick.Format(at);
+        // there and back: a point drawn on the picture is the point a click there gives (north is -Z, east +X)
+        float worst = 0;
+        int tried = 0;
+        foreach (var turn in new[] { false, true })
+        {
+            if (turn) map.OnMouseMove(0.4f, 0f, true);
+            foreach (var off in new System.Numerics.Vector2[] { new(0, 0), new(6000, 0), new(-6000, 2000), new(1500, -7000), new(-3000, 6000) })
+            {
+                var point = new System.Numerics.Vector2(-56000f, -13000f) + off;
+                if (!map.PlaceOf(point, out float u, out float v) || !map.WorldAt(u, v, out var back)) continue;
+                tried++;
+                worst = Math.Max(worst, System.Numerics.Vector2.Distance(point, back));
+            }
+        }
+        Expect(tried >= 8 && worst < 300f, $"map: a point drawn on the picture is picked back, turned or north-up ({tried} points, worst {worst / 10:0} m)");
+        map.OnKey('n');
+        map.PlaceOf(new(-56000f, -13000f), out float cu, out float cv);
+        map.ShiftClick(cu, cv);
+        string first = got;
+        bool said = first.StartsWith("-5", StringComparison.Ordinal) && map.HudLine.Contains(first);
+        map.Hover(cu, cv);
+        map.ShiftClick(cu, 0.02f);
+        Expect(said && got == first && !map.WorldAt(0.5f, 1.2f, out _) && !map.WorldAt(float.NaN, 0.5f, out _), $"map: Shift+click hands over the spot ({first}); off the picture gives none");
+        map.Hover(-1f, -1f);
+        Expect(PZA.NarkOS.Core.LaunchControl.Coordinates(PZA.NarkOS.Core.MapPick.Format(new(-56047.4f, -13187.6f)), out float x, out float z) && x == -56047f && z == -13188f,
+            "map: the copied text is what 'strike target' reads");
+        Expect(PZA.NarkOS.Core.CrtMap.FrameAt(0f, 0f, 0.11f) is { } f && Math.Abs(f.U - 0.5f) < 0.02f && Math.Abs(f.V - 0.5f) < 0.03f && PZA.NarkOS.Core.CrtMap.FrameAt(1f, 1f, 0.11f) is null,
+            "map: the glass's middle is the frame's middle, its corner is outside it");
+    }
+
+    sealed class FakeDrone : PZA.NarkOS.Core.IDrone
+    {
+        public readonly List<string> Asked = [];
+        public bool Pose_, Up;
+        public bool Present => true;
+        public bool HasPose => Pose_;
+        public bool Pose(out System.Numerics.Vector3 eye, out System.Numerics.Vector3 mark, out string readout)
+        { eye = new(0, 1000, 0); mark = new(0, 0, -1000); readout = "DRONE 1"; return Up; }
+        public string Launch(float x, float z) { Asked.Add(FormattableString.Invariant($"launch {x} {z}")); return "drone launching"; }
+        public string Fire(string mode) { Asked.Add("fire " + mode); return "fire asked"; }
+        public string Recall() { Asked.Add("recall"); return "recall asked"; }
+        public string Feed(bool on) { Asked.Add(on ? "feed on" : "feed off"); return "feed"; }
+        public string Mode(string mode) { Asked.Add("mode " + mode); return "mode " + mode; }
+        public string Status() => "drone 1: orbit\ndrone 2: home";
+    }
+
+    static void DroneCheck()
+    {
+        var fake = new FakeDrone();
+        var console = new PZA.NarkOS.Core.DroneConsole(fake, () => [new("Squin", new System.Numerics.Vector2(1000, -2000), PZA.NarkOS.Core.TopoKind.Town)],
+            () => new System.Numerics.Vector2(5, -6));
+        string Say(params string[] a) => string.Join("\n", console.Run(a).Select(l => l.Text));
+        Say("launch"); Say("launch", "100,", "-200"); Say("launch", "squin"); Say("mode", "LOCK"); Say("fire"); Say("fire", "laser"); Say("recall"); Say("feed", "full"); Say("feed", "off");
+        Expect(fake.Asked.SequenceEqual(["launch 5 -6", "launch 100 -200", "launch 1000 -2000", "mode lock", "fire ", "fire laser", "recall", "feed on", "feed off"]),
+            "drone: launch (view, coordinates, town), mode, fire, recall and the feed reach the Foundry: " + string.Join(" | ", fake.Asked));
+        Expect(Say("launch", "nowhere").Contains("no place") && Say("status").Contains("drone 2: home") && Say("help").Contains("drone feed"), "drone: unknown place, status lines, help");
+        fake.Asked.Clear();
+        Expect(Say("feed").Contains("full screen") && fake.Asked is ["feed on"], "drone: without a pose 'drone feed' opens the full-screen feed");
+        fake.Pose_ = true;
+        fake.Asked.Clear();
+        Expect(Say("feed").Contains("no drone in the air") && fake.Asked.Count == 0, "drone: with a pose and nothing up, the feed says so");
+        var cam = PZA.NarkOS.Core.DroneCamera.From(new(0, 1000, 0), new(0, 0, -1000), 1f);
+        Expect(cam is { } c && c.Pivot.Y == -1000 && Math.Abs(c.Yaw) < 1e-4 && Math.Abs(c.Pitch - MathF.PI / 4) < 1e-4 && Math.Abs(c.Distance - 1414.2f) < 0.5f
+               && PZA.NarkOS.Core.DroneCamera.From(new(float.NaN, 0, 0), default, 1f) is null,
+            "drone: the camera looks north and 45 degrees down at a mark ahead and below");
     }
 
     sealed class FakeMissiles : PZA.NarkOS.Core.IMissiles
@@ -1259,5 +1412,325 @@ end
         var under = topo.HeroReadout();
         Expect(under is { } u && u.State.Contains("UNDERGROUND"), $"TopoMapGame: a character below the ground is told so ({under?.State})");
         Expect(topo.OnKey('q') && topo.Done, "TopoMapGame: Q exits cleanly");
+
+        // Part B: map3d (world zoom + Dustlife war layer) and plain map [T] toggle
+        Console.WriteLine("== map3d (Dustlife war layer in 3D)");
+        RgbaBuffer.Enabled = true;
+        var warPlaces = new TopoWarPlace[]
+        {
+            new("t1", "town:t1", "Stack", "base", "holy_nation", "The Holy Nation", false, -30000f, -20000f),
+            new("t2", "town:t2", "Bad Teeth", "base", "holy_nation", "The Holy Nation", true, 10000f, -25000f),
+            new("t3", "town:t3", "Squin", "base", "shek_kingdom", "Shek Kingdom", false, -40000f, 25000f),
+            new("t4", "town:t4", "Heng", "resource", "united_cities", "United Cities", false, 55000f, -10000f),
+            new("t5", "town:t5", "Ruined Outpost", "territory", "", "", false, 0f, 0f),
+            new("t6", "town:t6", "NaN Town", "base", "holy_nation", "The Holy Nation", false, float.NaN, 0f),
+        };
+        var warMap = new TopoMapGame(
+            getHero: () => new TopoHero("Beep", new System.Numerics.Vector3(0f, 1200f, 0f)),
+            sampleHeight: (x, z) => Land(x, z),
+            getWar: () => new TopoWarState(true, true, warPlaces),
+            warMode: true);
+        Expect(warMap.WarLayer && warMap.Span >= 14700f && warMap.Centre == System.Numerics.Vector2.Zero,
+            "map3d: opens at world zoom (15 km radius, origin) with the war layer ON");
+        Expect(warMap.WarHeldCount == 4 && warMap.WarSiegeCount == 1,
+            $"map3d: counts valid held places and sieges, ignoring unheld and NaN ({warMap.WarHeldCount} held, {warMap.WarSiegeCount} siege)");
+        var hnCol1 = warMap.FactionColourOf("holy_nation");
+        char hnTag1 = warMap.FactionBadgeOf("holy_nation");
+        var skCol1 = warMap.FactionColourOf("shek_kingdom");
+        char skTag1 = warMap.FactionBadgeOf("shek_kingdom");
+        Expect(hnCol1 != skCol1 && hnTag1 != skTag1,
+            $"map3d: distinct factions get distinct colours and monochrome badges (HN={hnTag1}, SK={skTag1})");
+        warMap.Tick(0.25);
+        warMap.Tick(0.25);
+        Expect(warMap.FactionColourOf("holy_nation") == hnCol1 && warMap.FactionBadgeOf("holy_nation") == hnTag1,
+            "map3d: the same faction keeps the same colour and monochrome badge for the whole session");
+        int flagPx = 0;
+        var wpx = warMap.RgbaFrame!.RawBytes;
+        for (int i = 0; i + 3 < wpx.Length; i += 4)
+            if (wpx[i] == hnCol1.R && wpx[i + 1] == hnCol1.G && wpx[i + 2] == hnCol1.B) flagPx++;
+        Expect(flagPx >= 20, $"map3d: draws held-place flags/legend in holder colour ({flagPx} px)");
+
+        // Plain map [T] toggles the war layer
+        var plainMap = new TopoMapGame(
+            getHero: () => new TopoHero("Beep", new System.Numerics.Vector3(0f, 1200f, 0f)),
+            sampleHeight: (x, z) => Land(x, z),
+            getWar: () => new TopoWarState(true, true, warPlaces),
+            warMode: false);
+        Expect(!plainMap.WarLayer, "map: starts with war layer OFF");
+        plainMap.OnKey('t');
+        Expect(plainMap.WarLayer && plainMap.WarHeldCount == 4, "map: [T] turns the war layer ON");
+        plainMap.OnKey('t');
+        Expect(!plainMap.WarLayer, "map: [T] turns the war layer OFF again");
+
+        // Dustlife missing or inactive: terrain still shows, one status line, no error
+        var noDust = new TopoMapGame(sampleHeight: (x, z) => Land(x, z), getWar: () => TopoWarState.Unavailable, warMode: true);
+        int litNoDust = 0;
+        var npx = noDust.RgbaFrame!.RawBytes;
+        for (int i = 0; i + 3 < npx.Length; i += 4) if (npx[i] > 16 || npx[i + 1] > 16 || npx[i + 2] > 16) litNoDust++;
+        Expect(noDust.WarStatusLine.Contains("DUSTLIFE NOT LOADED") && litNoDust > 5000,
+            $"map3d: Dustlife missing shows terrain ({litNoDust} lit px) and status '{noDust.WarStatusLine}'");
+
+        var noWar = new TopoMapGame(sampleHeight: (x, z) => Land(x, z), getWar: () => new TopoWarState(true, false, []), warMode: true);
+        Expect(noWar.WarStatusLine.Contains("NO ACTIVE WAR"), $"map3d: inactive war shows '{noWar.WarStatusLine}'");
+
+        // Dustlife MP bands/plans + SupplyLines live caravans ([G] toggle) + NetView v3 auth sync
+        var bands = new TopoWarBand[] { new("holy_nation", "The Holy Nation", -10000f, -15000f, 12, true), new("shek_kingdom", "Shek Kingdom", float.NaN, 0f, 8, false) };
+        var plans = new TopoWarPlan[] { new("united_cities", "United Cities", "Stack", -30000f, -20000f, 4.5) };
+        var caravans = new TopoCaravan[]
+        {
+            new("uc", "Heng", "Heft", "food", 40, false, 15000f, -5000f),
+            new("smugglers", "Shark", "Squin", "hash", 12, true, -20000f, 12000f),
+            new("uc", "Heng", "Heft", "food", 5, false, float.NaN, 0f),
+        };
+        var mpMap = new TopoMapGame(
+            sampleHeight: (x, z) => Land(x, z),
+            getWar: () => new TopoWarState(true, true, warPlaces, bands, plans),
+            warMode: true,
+            getCaravans: () => new TopoCaravanState(true, true, caravans),
+            caravanMode: false);
+        Expect(mpMap.WarBandCount == 1 && mpMap.WarPlanCount == 1 && !mpMap.CaravanLayer,
+            $"map3d: renders Dustlife bands ({mpMap.WarBandCount}) and plans ({mpMap.WarPlanCount}), ignoring NaN");
+        mpMap.OnKey('g');
+        Expect(mpMap.CaravanLayer && mpMap.CaravanCount == 2,
+            $"map3d: [G] toggles SupplyLines live caravan layer ON ({mpMap.CaravanCount} valid caravans)");
+        mpMap.OnKey('g');
+        Expect(!mpMap.CaravanLayer, "map3d: [G] toggles SupplyLines caravan layer OFF");
+
+        var nv = new NetView(
+            [new TerminalView("t1", "outpost", 2, new(1, 2, 3), 7) { Tokens = ["cpu_catlon", "ai_core"] }],
+            [], [], [], [],
+            [new PlayerView(0, "Burn", new(4, 5, 6), 55f, 7, IsSkeleton: true, Tokens: ["bugmaster_map"])],
+            []);
+        using (var ms = new MemoryStream())
+        {
+            using (var bw = new BinaryWriter(ms, System.Text.Encoding.UTF8, leaveOpen: true)) nv.Write(bw);
+            ms.Position = 0;
+            using var br = new BinaryReader(ms, System.Text.Encoding.UTF8);
+            var nv2 = NetView.Read(br);
+            Expect(nv2.Terminals[0].Tokens.SequenceEqual(["cpu_catlon", "ai_core"])
+                && nv2.Players[0].IsSkeleton
+                && (nv2.Players[0].Tokens?.SequenceEqual(["bugmaster_map"]) ?? false),
+                "NetView v3: round-trips terminal slotted Tokens and player IsSkeleton + carried Tokens");
+        }
+        RgbaBuffer.Enabled = false;
+    }
+
+    static void LoreAndMailCheck(string dir)
+    {
+        Console.WriteLine("== LoreArchive, operator privilege tiers, and MailBox");
+        Expect(LoreArchive.MatchToken(LoreArchive.AiCoreRecord, "AI Core") == "ai_core", "MatchToken: AI Core");
+        Expect(LoreArchive.MatchToken("1-gamedata.base", "CPU of Cat-Lon") == "cpu_catlon", "MatchToken: CPU of Cat-Lon");
+        Expect(LoreArchive.MatchToken("1-gamedata.base", "CPU of the Head of Agriculture") == "cpu_agri", "MatchToken: Head of Agriculture");
+        Expect(LoreArchive.MatchToken("1-gamedata.base", "CPU of Rhinobot") == "cpu_rhinobot", "MatchToken: Rhinobot");
+        Expect(LoreArchive.MatchToken("1-gamedata.base", "CPU of General Jang") == "cpu_jang", "MatchToken: General Jang");
+        Expect(LoreArchive.MatchToken("1-gamedata.base", "CPU of General Hat-12") == "cpu_hat12", "MatchToken: General Hat-12");
+        Expect(LoreArchive.MatchToken("1-gamedata.base", "Treasure Map (Cat-Lon's Exile)") == "bugmaster_map", "MatchToken: Treasure Map");
+        Expect(LoreArchive.MatchToken("1-gamedata.base", "Human Teeth") == "human_teeth", "MatchToken: Human Teeth");
+        Expect(LoreArchive.MatchToken("1-gamedata.base", "Dried Meat") is null, "MatchToken: non-relic returns null");
+
+        var flesh = new OperatorAuth("Beep", false, []);
+        var skel = new OperatorAuth("Burn", true, []);
+        var slotted = new OperatorAuth("Beep", false, ["cpu_catlon"]);
+        Expect(flesh.Tier == 1 && skel.Tier == 2 && slotted.Tier == 2, "OperatorAuth tiers: flesh=1, skeleton=2, slotted CPU=2");
+
+        string pubOrigin = string.Join("\n", LoreArchive.RunArchive(flesh, ["origin"]).Select(l => l.Text));
+        string lockObed = string.Join("\n", LoreArchive.RunArchive(flesh, ["obedience"]).Select(l => l.Text));
+        Expect(pubOrigin.Contains("blue-phosphor") && pubOrigin.Contains("World's End"), "Tier 1 reads public origin dossier");
+        Expect(lockObed.Contains("ERR_CEREBRAL_OVERFLOW") && lockObed.Contains("IYO_DESK_02"), "Tier 1 hits Iyo's ERR_CEREBRAL_OVERFLOW lock on Obedience");
+
+        string skelObed = string.Join("\n", LoreArchive.RunArchive(skel, ["obedience"]).Select(l => l.Text));
+        string cpuCat = string.Join("\n", LoreArchive.RunArchive(slotted, ["catlon"]).Select(l => l.Text));
+        Expect(skelObed.Contains("Behemoths") && skelObed.Contains("handshake_brother"), "Tier 2 Skeleton unlocks Obedience dossier");
+        Expect(cpuCat.Contains("DIRECT CPU SECTOR MOUNT: CPU of Cat-Lon") && cpuCat.Contains("STORMTHRALLS"), "Tier 2 slotted CPU mounts Cat-Lon sector directly");
+
+        var mb = new MailBox();
+        string m1Flesh = string.Join("\n", mb.Run(flesh, ["read", "1"]).Select(l => l.Text));
+        string m1Skel = string.Join("\n", mb.Run(skel, ["read", "1"]).Select(l => l.Text));
+        Expect(m1Flesh.Contains("ERR_CEREBRAL_OVERFLOW"), "MailBox: Tier 1 sees encrypted Iyo dead-drop");
+        Expect(m1Skel.Contains("IYO_DESK_02") && m1Skel.Contains("Obedience"), "MailBox: Tier 2 decrypts Iyo dead-drop");
+        mb.Run(flesh, ["send", "Squin", "Send", "more", "food"]);
+        Expect(mb.SentCount == 1, "MailBox: send queues outpost message");
+        byte[] saved = mb.SaveBytes();
+        var mb2 = new MailBox();
+        Expect(mb2.LoadBytes(saved) && mb2.SentCount == 1, "MailBox: SaveBytes/LoadBytes round-trip");
+        Expect(!mb2.LoadBytes([1, 2, 3, 4, 5]), "MailBox: corrupt stream rejected without throwing");
+
+        // Offline Lua check for news bulletins & intercept
+        var host = new LocalScriptHost("0.4.0", _ => { });
+        var runner = new ProgramRunner(host, dir, _ => { });
+        var newsProg = runner.Load().First(p => p.Name == "news");
+        string bul = string.Join("\n", newsProg.Run(["bulletins"]).Select(l => l.Text));
+        string icp = string.Join("\n", newsProg.Run(["intercept"]).Select(l => l.Text));
+        Expect(bul.Contains("BUGMASTER") && bul.Contains("100,000c"), "news bulletins: shows World's End & Bugmaster flyer offline");
+        Expect(icp.Contains("ERR_CEREBRAL_OVERFLOW"), "news intercept: defaults to Tier 1 lock offline");
+    }
+
+    static void TapeDeckCheck(string dir)
+    {
+        Console.WriteLine("== TapeDeck holotape player and staged WAV segments");
+        int holoCount = TapePlayer.LoadHolograms(dir);
+        Expect(holoCount == 3, $"TapePlayer.LoadHolograms loads all 3 staged hologram PNGs (got {holoCount})");
+        foreach (var j in TapePlayer.Journals)
+        {
+            foreach (var seg in j.Segments)
+            {
+                string full = Path.Combine(dir, seg.File.Replace('/', Path.DirectorySeparatorChar));
+                bool exists = File.Exists(full);
+                Expect(exists, $"staged holotape {seg.File} present");
+                if (exists)
+                {
+                    var bytes = File.ReadAllBytes(full);
+                    bool isWav = bytes.Length > 44 && bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F';
+                    Expect(isWav && seg.Duration > 1.0 && seg.Duration < 19.9, $"holotape {seg.File} is valid WAV under Meitou 20s cap ({seg.Duration:0.00}s)");
+                }
+            }
+        }
+
+        var flesh = new OperatorAuth("Beep", false, []);
+        var skel = new OperatorAuth("Burn", true, []);
+        var tp = new TapePlayer();
+        string lockIyo = string.Join("\n", tp.RunCommand(flesh, ["iyo"]).Select(l => l.Text));
+        Expect(lockIyo.Contains("ERR_CEREBRAL_OVERFLOW"), "TapePlayer: Tier 1 Flesh blocked from Iyo holotape");
+
+        var played = new List<string>();
+        int stopped = 0;
+        var finch = TapePlayer.Find("finch")!;
+        bool prevRgba = RgbaBuffer.Enabled;
+        RgbaBuffer.Enabled = true;
+        var sess = new TapeSession(tp, finch, false, played.Add, () => stopped++);
+        sess.Tick(0.1);
+        int lit = 0;
+        var px = sess.RgbaFrame!.Pixels;
+        for (int i = 0; i < px.Length; i += 4) if (px[i] > 100 || px[i + 1] > 150 || px[i + 2] > 150) lit++;
+        Expect(tp.Playing && played.Count == 1 && played[0] == "tapes/finch_01.wav" && lit > 2000,
+            $"TapeSession: starts finch_01.wav and renders animated reel-to-reel deck ({lit} accent px)");
+
+        var sc = new Screen();
+        sess.DrawOverlay(sc);
+        Expect(sc.Text().Contains("HEADMASTER FINCH") && sc.Text().Contains("Machinist log 412"), "TapeSession: draws speaker header and synced subtitles");
+
+        // [B] leaves CRT UI while keeping audio playing in background
+        sess.OnKey('b');
+        Expect(sess.Done && tp.Playing && stopped == 0, "TapeSession: [B] leaves CRT while keeping holotape playing in background");
+
+        // Advance through all 3 segments seamlessly
+        for (int i = 0; i < 300; i++) tp.Advance(0.2);
+        Expect(!tp.Playing && played.SequenceEqual(["tapes/finch_01.wav", "tapes/finch_02.wav", "tapes/finch_03.wav"]),
+            $"TapePlayer: chained all 3 segments cleanly ({string.Join(" -> ", played)})");
+
+        // Start Cat-Lon on Tier 2, rewind with [R], and stop/eject with [S]
+        var catlon = TapePlayer.Find("catlon")!;
+        var sess2 = new TapeSession(tp, catlon, true, played.Add, () => stopped++);
+        tp.Advance(3.5);
+        bool rewQuit = sess2.OnKey('r');
+        Expect(!rewQuit && !sess2.Done && sess2.Rewinding && tp.Playing && tp.TotalElapsed < 0.01,
+            "TapeSession: [R] triggers fast-rewind animation and restarts journal cleanly without exiting");
+        sess2.Tick(0.1);
+        sess2.OnKey('s');
+        Expect(sess2.Done && !tp.Playing && stopped >= 1, "TapeSession: [S] stops SoundHandle and ejects tape");
+
+        if (Environment.GetEnvironmentVariable("PZA_TAPE_DUMP") is { Length: > 0 } tapeDump)
+        {
+            Directory.CreateDirectory(tapeDump);
+            foreach (var j in TapePlayer.Journals)
+            {
+                var dtp = new TapePlayer();
+                var ds = new TapeSession(dtp, j, true, _ => { }, () => { });
+                ds.Tick(0.45);
+                File.WriteAllBytes(Path.Combine(tapeDump, $"tape_{j.Id}.rgba"), ds.RgbaFrame!.RawBytes);
+            }
+            var dd = new DesktopSession(() => skel, _ => { }, () => 0f);
+            File.WriteAllBytes(Path.Combine(tapeDump, "desk.rgba"), dd.RgbaFrame!.RawBytes);
+        }
+
+        // Clickable 4x3 blue-phosphor Desktop App Launcher ('desk' / 'menu' / 'apps')
+        string? launched = null;
+        var desk = new DesktopSession(() => skel, cmd => launched = cmd, () => 0f);
+        int dlit = 0;
+        var dpx = desk.RgbaFrame!.Pixels;
+        for (int i = 0; i < dpx.Length; i += 4) if (dpx[i + 1] > 180 || dpx[i + 2] > 180) dlit++;
+        Expect(dlit > 4000, $"DesktopSession: renders 4x3 blue-phosphor clickable icon grid ({dlit} bright px)");
+        bool navQuit = desk.OnKey('l') || desk.OnKey('s');
+        Expect(!navQuit && !desk.Done && desk.SelectedIndex == 5, $"DesktopSession: keyboard nav L+S moves selection without closing (sel={desk.SelectedIndex})");
+        desk.Hover(0.15f, 0.22f); // tile 0: MAP 3D
+        Expect(desk.HoveredIndex == 0, $"DesktopSession: hover highlights tile 0 (got {desk.HoveredIndex})");
+        desk.OnMouseClick(-0.7f, -0.56f);
+        Expect(desk.Done && launched == "map3d", $"DesktopSession: click launches 'map3d' (got '{launched}')");
+        launched = null;
+        var desk2 = new DesktopSession(() => flesh, cmd => launched = cmd, () => 0f);
+        bool hkQuit = desk2.OnKey('3');
+        Expect(!hkQuit && desk2.Done && launched == "play", $"DesktopSession: hotkey '3' launches 'play' (got '{launched}')");
+
+        // Real 3D FLIR Thermal signature projection (WHOT / BHOT)
+        var heatBuf = new System.Numerics.Vector4[ThermalFlir.MaxSlots * 2];
+        var emitters = new ThermalEmitter[]
+        {
+            new(new(0f, 10f, -100f), 6.5f, 17.5f, 0.90f, 0),    // organic living body in front of camera
+            new(new(18f, 11f, -120f), 5.5f, 16f, 0.32f, 1),     // Skeleton (cool metal + warm CPU core)
+            new(new(0f, 10f,  50f), 6.5f, 17.5f, 0.90f, 0),     // behind camera -> culled
+            new(new(float.NaN, 0f, -80f), 6f, 16f, 0.9f, 0),    // NaN -> ignored
+        };
+        int hCount = ThermalFlir.Project(emitters, System.Numerics.Vector3.Zero, System.Numerics.Matrix4x4.Identity, 1.0f, 16f / 9f, false, heatBuf);
+        Expect(hCount == 2 && heatBuf[0].X > 0.45f && heatBuf[0].X < 0.55f && heatBuf[ThermalFlir.MaxSlots].W < 0.5f && heatBuf[ThermalFlir.MaxSlots + 1].W > 0.5f,
+            $"ThermalFlir: projected 2 visible heat signatures (organic + Skeleton coreOnly, culled behind/NaN; count={hCount})");
+
+        // NarkoNet MP IRC chat + Gurgler Island Prince spam email + NarkNetSend wire round-trip
+        var hub = new NarkoNetHub();
+        string? sentCh = null, sentMsg = null;
+        var chatOut = string.Join("\n", hub.RunCommand(flesh, ["hello", "outpost"], (ch, _, msg) => { sentCh = ch; sentMsg = msg; }, true).Select(l => l.Text));
+        Expect(sentCh == "#outpost" && sentMsg == "hello outpost" && chatOut.Contains("hello outpost"),
+            "NarkoNet: broadcasts chat line to #outpost and renders transcript");
+        var gurgOut = string.Join("\n", hub.RunCommand(flesh, ["join", "#gurgler"]).Select(l => l.Text));
+        Expect(gurgOut.Contains("gurgler island"), "NarkoNet: #gurgler channel carries Gurgler Prince relay");
+        var mb = new MailBox();
+        string gurgMail = string.Join("\n", mb.Run(flesh, ["read", "4"]).Select(l => l.Text));
+        Expect(gurgMail.Contains("prince from gurgler island"), "MailBox: packet 4 carries canon Gurgler Island Prince scam email");
+        int beforeSent = mb.SentCount;
+        mb.Run(flesh, ["send", "gurgler", "500"]);
+        Expect(mb.SentCount == beforeSent + 2, "MailBox: sending to gurgler triggers Fishman Prince auto-reply");
+        using (var ms = new MemoryStream())
+        {
+            var wire = new PZA.NarkOS.Meitou.NarkNetSend(0, "#outpost", "Beep", "beep!") { Tick = 77 };
+            using (var bw = new BinaryWriter(ms, System.Text.Encoding.UTF8, true)) wire.Write(bw);
+            ms.Position = 0;
+            using var br = new BinaryReader(ms, System.Text.Encoding.UTF8, true);
+            var back = PZA.NarkOS.Meitou.NarkNetSend.Read(br, 77);
+            Expect(back == wire, "NarkNetSend: round-trips cleanly over binary wire");
+        }
+
+        // CATWIRE.EXE clearinghouse, Outpost Redstone (PLC), and Virtual Filesystem (VFS)
+        var cw = new CatWireLedger();
+        bool scamFired = false;
+        string cwOut = string.Join("\n", cw.Run(flesh, ["wire", "gurgler", "500"], () => 2000, onGurglerScam: (_, _) => scamFired = true).Select(l => l.Text));
+        Expect(cw.Entries.Count == 1 && scamFired && cwOut.Contains("CATWIRE SENT: 500c"), "CatWire: wires 500c with 2% fee and triggers Gurgler scam receipt");
+        var cw2 = new CatWireLedger();
+        cw2.LoadBytes(cw.SaveBytes());
+        Expect(cw2.Entries.Count == 1 && cw2.Entries[0].Amount == 500, "CatWire: SaveBytes/LoadBytes round-trip");
+
+        var plc = new OutpostPlc();
+        plc.LoadDefensePreset();
+        var firedActs = new List<PlcAction>();
+        int nFired = plc.Evaluate(100.0, 14.0, 30f, 4, (a, _) => firedActs.Add(a));
+        Expect(nFired == 2 && firedActs.Contains(PlcAction.CloseGates) && firedActs.Contains(PlcAction.Alarm),
+            "OutpostPlc: defense preset fires CloseGates + Alarm on hostile contact < 45m");
+        var plc2 = new OutpostPlc();
+        plc2.LoadBytes(plc.SaveBytes());
+        Expect(plc2.Rules.Count == 4, "OutpostPlc: SaveBytes/LoadBytes round-trip");
+
+        var vfs = new NarkVfs();
+        vfs.RunWrite(["notes.txt", "guard the north gate"]);
+        string catTxt = string.Join("\n", vfs.RunCat(["notes.txt"], _ => null).Select(l => l.Text));
+        Expect(catTxt.Contains("guard the north gate"), "NarkVfs: write/cat in /home works");
+        var vfs2 = new NarkVfs();
+        vfs2.LoadBytes(vfs.SaveBytes());
+        Expect(string.Join("\n", vfs2.RunCat(["/home/notes.txt"], _ => null).Select(l => l.Text)).Contains("guard the north gate"),
+            "NarkVfs: SaveBytes/LoadBytes round-trip");
+
+        var smartNone = DesktopSession.BuildGameTiles(false, false, false, false);
+        var smartAll = DesktopSession.BuildGameTiles(true, true, true, true);
+        Expect(smartNone.Any(t => t.Command == "chat") && smartNone.Any(t => t.Command == "catwire") && smartNone.Any(t => t.Command == "plc")
+               && !smartNone.Any(t => t.Command == "foundry") && smartAll.Any(t => t.Command == "foundry") && smartAll.Length == 12,
+            $"DesktopSession.BuildGameTiles: smart tile filtering works (none={smartNone.Length}, all={smartAll.Length})");
+        RgbaBuffer.Enabled = prevRgba;
     }
 }

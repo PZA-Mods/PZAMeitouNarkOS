@@ -92,6 +92,39 @@ public sealed class PsxTexture
             }
         return new PsxTexture(16, 16, b);
     }
+
+    /// <summary>Procedural 16x16 corrugated Second Empire steel bulkhead with horizontal ribs and rivets.</summary>
+    public static PsxTexture MakeBulkhead()
+    {
+        var b = new byte[16 * 16];
+        for (int y = 0; y < 16; y++)
+            for (int x = 0; x < 16; x++)
+            {
+                bool seam = y == 0 || y == 15 || x == 0;
+                bool rib = y == 4 || y == 11;
+                bool bolt = (y is 2 or 13) && (x is 3 or 12);
+                int corrug = (x & 1) == 0 ? 18 : -14;
+                int rust = ((x * 23 ^ y * 41) & 15) - 7;
+                int v = seam ? 75 : bolt ? 248 : rib ? 225 : 172 + corrug + rust;
+                b[y * 16 + x] = (byte)Math.Clamp(v, 55, 255);
+            }
+        return new PsxTexture(16, 16, b);
+    }
+
+    /// <summary>Procedural 16x16 industrial Second Empire floor grate.</summary>
+    public static PsxTexture MakeGrate()
+    {
+        var b = new byte[16 * 16];
+        for (int y = 0; y < 16; y++)
+            for (int x = 0; x < 16; x++)
+            {
+                bool frame = x == 0 || y == 0 || x == 15 || y == 15 || x == 8 || y == 8;
+                bool slot = !frame && ((x & 3) == 1 || (x & 3) == 2) && ((y & 3) == 1 || (y & 3) == 2);
+                int grain = ((x * 13 + y * 31) & 15);
+                b[y * 16 + x] = (byte)(frame ? 215 + grain : slot ? 72 : 165 + grain);
+            }
+        return new PsxTexture(16, 16, b);
+    }
 }
 
 public sealed class PsxRaster
@@ -217,6 +250,44 @@ public sealed class PsxRaster
         var p011 = new Vector3(x0, y1, z1); var p111 = new Vector3(x1, y1, z1);
 
         // +Z, -Z, +X, -X, +Y, -Y (CCW viewed from outside)
+        Quad(fb, p101, p001, p011, p111, albedo, emissive, ramp, tex);
+        Quad(fb, p000, p100, p110, p010, albedo, emissive, ramp, tex);
+        Quad(fb, p100, p101, p111, p110, albedo, emissive, ramp, tex);
+        Quad(fb, p001, p000, p010, p011, albedo, emissive, ramp, tex);
+        Quad(fb, p010, p110, p111, p011, albedo, emissive, ramp, tex);
+        Quad(fb, p001, p101, p100, p000, albedo, emissive, ramp, tex);
+    }
+
+    /// <summary>Draw a yaw-rotated box (centre, half-extents, yaw radians around +Y) for articulated PSX-3D figures.</summary>
+    public void OrientedBox(FrameBuffer fb, Vector3 c, Vector3 h, float yaw, float albedo = 0.85f, float emissive = 0f, MatRamp ramp = MatRamp.Stone, PsxTexture? tex = null)
+    {
+        float cy = MathF.Cos(yaw), sy = MathF.Sin(yaw);
+        var rx = new Vector3(cy, 0f, -sy) * h.X;
+        var ry = new Vector3(0f, h.Y, 0f);
+        var rz = new Vector3(sy, 0f, cy) * h.Z;
+        BoxBasis(fb, c, rx, ry, rz, albedo, emissive, ramp, tex);
+    }
+
+    /// <summary>Draw a solid 3D bone/strut box connecting world point <paramref name="a"/> to <paramref name="b"/>.</summary>
+    public void Limb(FrameBuffer fb, Vector3 a, Vector3 b, float radius, float albedo = 0.82f, float emissive = 0f, MatRamp ramp = MatRamp.Steel)
+    {
+        var d = b - a;
+        float len = d.Length();
+        if (len < 1e-4f) return;
+        var dir = d / len;
+        var up = MathF.Abs(dir.Y) > 0.92f ? Vector3.UnitX : Vector3.UnitY;
+        var side = Vector3.Normalize(Vector3.Cross(up, dir)) * radius;
+        var ortho = Vector3.Cross(dir, side);
+        BoxBasis(fb, (a + b) * 0.5f, side, ortho, d * 0.5f, albedo, emissive, ramp, null);
+    }
+
+    void BoxBasis(FrameBuffer fb, Vector3 c, Vector3 rx, Vector3 ry, Vector3 rz, float albedo, float emissive, MatRamp ramp, PsxTexture? tex)
+    {
+        var p000 = c - rx - ry - rz; var p100 = c + rx - ry - rz;
+        var p010 = c - rx + ry - rz; var p110 = c + rx + ry - rz;
+        var p001 = c - rx - ry + rz; var p101 = c + rx - ry + rz;
+        var p011 = c - rx + ry + rz; var p111 = c + rx + ry + rz;
+
         Quad(fb, p101, p001, p011, p111, albedo, emissive, ramp, tex);
         Quad(fb, p000, p100, p110, p010, albedo, emissive, ramp, tex);
         Quad(fb, p100, p101, p111, p110, albedo, emissive, ramp, tex);

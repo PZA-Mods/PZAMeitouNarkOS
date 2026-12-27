@@ -63,4 +63,9 @@ function run(args)
   places(args[1] == "all")
   term.print("")
   roads()
+  if auth and auth.tier and (auth.tier() or 1) >= 2 then
+    term.print("")
+    term.head("HIDDEN PARTITION // WORLD'S END OFF-LEDGER [TIER 2]")
+    term.print("  AI Core buybacks -> UID: IYO_DESK_02 (burn pile, 0c)", "dim")
+  end
 end

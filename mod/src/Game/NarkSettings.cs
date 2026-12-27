@@ -1,5 +1,7 @@
 // PZA's NarkOS. Author: PZA. Licence: GPLv3 or later.
 // The Settings > Mods group (MeitouClient docs/modding.md "Settings"): ready-made choices, no sliders (the user's rule for looks).
+using System.Globalization;
+using System.Text.Json;
 using Meitou.Modding;
 
 namespace PZA.NarkOS.Meitou;
@@ -49,4 +51,73 @@ public sealed class NarkSettings
 
     [Setting("Keyboard place down", Hint = "Where you left the terminal's keyboard window (an offset from the middle of the screen). Drag its title to move it.", Min = -1, Max = 2, Step = 0.001)]
     public double KeysY { get; set; } = -0.2;
+}
+
+/// <summary>Keeps NarkSettings in pza.narkos.settings.json beside the mod (exact same format as before, so updating players keep their choices).</summary>
+public static class NarkSettingsStore
+{
+    public static void Set(ModSettingsGroup? group, object target, string key, object value)
+    {
+        var s = group?.Settings.FirstOrDefault(x => x.Key == key);
+        if (s is not null) s.Set(value);
+        else target.GetType().GetProperty(key)!.SetValue(target, value);
+    }
+
+    public static string FileFor(string folder, string modId) => Path.Combine(folder, modId + ".settings.json");
+
+    public static List<string> Keep(ModSettingsGroup group, string folder, Action<string>? log = null)
+    {
+        var lines = new List<string>();
+        string path = FileFor(folder, group.ModId), name = Path.GetFileName(path);
+        int applied = 0;
+        var refused = new List<string>();
+        try
+        {
+            if (File.Exists(path))
+            {
+                var saved = JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(path)) ?? [];
+                foreach (var (key, text) in saved)
+                {
+                    var s = group.Settings.FirstOrDefault(x => x.Key == key);
+                    object? v = s is null ? null : Parse(s, text);
+                    if (v is null) { refused.Add(key); continue; }
+                    if (s!.Text == text) continue;
+                    try { s.Set(v); applied++; }
+                    catch { refused.Add(key); }
+                }
+            }
+            lines.Add($"settings kept in {name}: {applied} value(s) put back" + (refused.Count > 0 ? $"; ignored {string.Join(", ", refused)}" : ""));
+        }
+        catch (Exception e)
+        {
+            lines.Add($"could not read {name} ({e.GetType().Name}: {e.Message}); starting from Meitou's saved settings");
+        }
+        bool failed = false;
+        group.Changed += _ =>
+        {
+            try { Save(group, path); }
+            catch (Exception e)
+            {
+                if (failed) return;
+                failed = true;
+                (log ?? NarkOSMod.Log)($"could not write {name} ({e.GetType().Name}: {e.Message}); changes made in the game are not kept");
+            }
+        };
+        return lines;
+    }
+
+    public static void Save(ModSettingsGroup group, string path)
+    {
+        var all = group.Settings.ToDictionary(s => s.Key, s => s.Text, StringComparer.Ordinal);
+        string tmp = path + ".tmp";
+        File.WriteAllText(tmp, JsonSerializer.Serialize(all, new JsonSerializerOptions { WriteIndented = true }));
+        File.Move(tmp, path, overwrite: true);
+    }
+
+    static object? Parse(ModSetting s, string text) => s.Kind switch
+    {
+        ModSettingKind.Switch => bool.TryParse(text, out bool b) ? b : null,
+        ModSettingKind.Slider => double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out double d) && double.IsFinite(d) ? d : null,
+        _ => s.Options.Contains(text) ? text : null,
+    };
 }

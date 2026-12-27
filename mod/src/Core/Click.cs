@@ -14,6 +14,23 @@ public static class CrtMap
     /// curvature (0 for flat glass). Null off the text area or for a value that is not a number.</summary>
     public static (int Col, int Row)? CellAt(float gx, float gy, float k)
     {
+        if (TextAt(gx, gy, k) is not { } t) return null;
+        int col = Math.Clamp((int)(t.X * Screen.Cols), 0, Screen.Cols - 1), row = Math.Clamp((int)(t.Y * Screen.Rows), 0, Screen.Rows - 1);
+        return (col, row);
+    }
+
+    /// <summary>The point of the glass as a place in the framebuffer (0..1 across and down it), or null off the text area. The frame sits
+    /// FrameBuffer.Left, Top text pixels in, Width x Height at Scale.</summary>
+    public static (float U, float V)? FrameAt(float gx, float gy, float k)
+    {
+        if (TextAt(gx, gy, k) is not { } t) return null;
+        float u = (t.X * Screen.Cols * 6 - FrameBuffer.Left) / (FrameBuffer.Width * FrameBuffer.Scale);
+        float v = (t.Y * Screen.Rows * 10 - FrameBuffer.Top) / (FrameBuffer.Height * FrameBuffer.Scale);
+        return u is >= 0f and < 1f && v is >= 0f and < 1f ? (u, v) : null;
+    }
+
+    static (float X, float Y)? TextAt(float gx, float gy, float k)
+    {
         if (!float.IsFinite(gx) || !float.IsFinite(gy) || !float.IsFinite(k) || MathF.Abs(gx) > 1f || MathF.Abs(gy) > 1f) return null;
         k = Math.Clamp(k, 0f, 1f);
         // the shader: g in -1..1 with y up, c = g (1 + k |g|^2) / (1 + k / 2), t = c (1, -1) / 2 + 1/2 (y 0 the top row)
@@ -24,8 +41,7 @@ public static class CrtMap
         tx = (tx - MarginX) / (1f - 2f * MarginX);
         ty = (ty - MarginY) / (1f - 2f * MarginY);
         if (tx < 0f || tx >= 1f || ty < 0f || ty >= 1f) return null;
-        int col = Math.Clamp((int)(tx * Screen.Cols), 0, Screen.Cols - 1), row = Math.Clamp((int)(ty * Screen.Rows), 0, Screen.Rows - 1);
-        return (col, row);
+        return (tx, ty);
     }
 }
 

@@ -82,7 +82,7 @@ public sealed partial class Shell
         try
         {
             rt.Tick(dt);
-            if (rt.Done) CloseSession();
+            if (rt.Done && ReferenceEquals(ActiveSession, rt)) CloseSession();
         }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
@@ -97,7 +97,7 @@ public sealed partial class Shell
         if (ActiveSession is not IRealtimeSession rt) return false;
         try
         {
-            if (rt.OnKey(key) || rt.Done) CloseSession();
+            if ((rt.OnKey(key) || rt.Done) && ReferenceEquals(ActiveSession, rt)) CloseSession();
         }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
@@ -111,7 +111,7 @@ public sealed partial class Shell
     public bool RealtimeClick(float nx, float ny)
     {
         if (ActiveSession is not IRealtimeSession rt) return false;
-        try { rt.OnMouseClick(nx, ny); if (rt.Done) CloseSession(); }
+        try { rt.OnMouseClick(nx, ny); if (rt.Done && ReferenceEquals(ActiveSession, rt)) CloseSession(); }
         catch (Exception e) when (e is not OutOfMemoryException) { Out.Add("session: " + e.GetType().Name, Ink.Inverse); CloseSession(); }
         return true;
     }
@@ -120,7 +120,7 @@ public sealed partial class Shell
     public bool RealtimeMove(float dx, float dy, bool dragging)
     {
         if (ActiveSession is not IRealtimeSession rt) return false;
-        try { rt.OnMouseMove(dx, dy, dragging); if (rt.Done) CloseSession(); }
+        try { rt.OnMouseMove(dx, dy, dragging); if (rt.Done && ReferenceEquals(ActiveSession, rt)) CloseSession(); }
         catch (Exception e) when (e is not OutOfMemoryException) { Out.Add("session: " + e.GetType().Name, Ink.Inverse); CloseSession(); }
         return true;
     }
@@ -382,8 +382,8 @@ public sealed partial class Shell
                 return;
             case "about":
                 Out.Add(Flavour == Flavour.NarkOS
-                    ? T("about.nark", "NarkOS, Narko-Tek Systems. Unregistered. Programs are MeitouMoonscript Lua.")
-                    : T("about.okran", "OkranOS, licensed by the Phoenix. Programs are MeitouMoonscript Lua."), Ink.Normal);
+                    ? T("about.nark", "NarkOS, Narko-Tek Systems. Unregistered. Programs are Meitou Lua.")
+                    : T("about.okran", "OkranOS, licensed by the Phoenix. Programs are Meitou Lua."), Ink.Normal);
                 Out.Add(T("about.by", "PZA's NarkOS, by PZA. GPLv3."), Ink.Dim);
                 return;
             case "echo":

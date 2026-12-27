@@ -25,7 +25,6 @@
     <Reference Include="0Harmony"><HintPath>$(MeitouDir)\0Harmony.dll</HintPath><Private>false</Private></Reference>
     <!-- the mod itself (build.ps1 builds it first and copies the staged DLL next to check.dll) -->
     <Reference Include="PZANarkOS.Meitou"><HintPath>$(ModDll)</HintPath><Private>false</Private></Reference>
-    <Reference Include="MeitouMoonscript"><Aliases>moon</Aliases><HintPath>$(MoonscriptDll)</HintPath><Private>false</Private></Reference>
   </ItemGroup>
   <ItemGroup>
     <!-- PZA's Meitou UI check kit: PzaCheckInput clicks with the release at the pointer (Meitou 0.27.1-nightly.20261210.2+) -->

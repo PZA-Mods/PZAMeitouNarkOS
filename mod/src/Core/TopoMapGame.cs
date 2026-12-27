@@ -12,7 +12,65 @@ public readonly record struct TopoBeacon(string Name, Vector2 WorldXz, TopoKind 
 /// <summary>The selected character: name and world position (x, y up, z), all in game units (1 unit = 0.1 m).</summary>
 public readonly record struct TopoHero(string Name, Vector3 Pos);
 
-public sealed class TopoMapGame : IRealtimeSession
+/// <summary>One Dustlife war place for the 3D war layer (game-free; coordinates in world units, 10 units = 1 m).</summary>
+public readonly record struct TopoWarPlace(
+    string Town,
+    string Node,
+    string Name,
+    string Kind,
+    string HolderKey,
+    string HolderName,
+    bool Besieged,
+    float X,
+    float Z);
+
+/// <summary>One marching Dustlife warband (single-player DustlifeView.Current or multiplayer snapshot extra).</summary>
+public readonly record struct TopoWarBand(
+    string FactionKey,
+    string FactionName,
+    float X,
+    float Z,
+    int Size,
+    bool LiveSquad);
+
+/// <summary>One known planned Dustlife attack (DustlifeView.Plans).</summary>
+public readonly record struct TopoWarPlan(
+    string FactionKey,
+    string FactionName,
+    string TargetName,
+    float X,
+    float Z,
+    double InHours);
+
+/// <summary>Snapshot of Dustlife's war state passed into TopoMapGame (game-free).</summary>
+public readonly record struct TopoWarState(
+    bool Available,
+    bool Active,
+    IReadOnlyList<TopoWarPlace> Places,
+    IReadOnlyList<TopoWarBand>? Bands = null,
+    IReadOnlyList<TopoWarPlan>? Plans = null)
+{
+    public static readonly TopoWarState Unavailable = new(false, false, []);
+}
+
+/// <summary>One live walking SupplyLines caravan (EconomyApi.Caravans with live X/Z).</summary>
+public readonly record struct TopoCaravan(
+    string Faction,
+    string From,
+    string To,
+    string Good,
+    int Amount,
+    bool Smuggler,
+    float X,
+    float Z);
+
+/// <summary>Snapshot of SupplyLines' live caravans passed into TopoMapGame (game-free).</summary>
+public readonly record struct TopoCaravanState(bool Available, bool Active, IReadOnlyList<TopoCaravan> Caravans)
+{
+    public static readonly TopoCaravanState Unavailable = new(false, false, []);
+}
+
+public sealed class TopoMapGame : IRealtimeSession, IMapPick
 {
     const int MaxN = 64;           // heightfield size limit
     const int VoxelN = 26;         // columns a side in VOXEL mode (676 columns)
@@ -35,18 +93,46 @@ public sealed class TopoMapGame : IRealtimeSession
     readonly Func<float, float, float?> _sampleHeight;
     readonly Func<IReadOnlyList<TopoBeacon>> _getBeacons;
     readonly Func<IReadOnlyList<Vector2[]>> _getRoads;
+    readonly Func<TopoWarState> _getWar;
+    readonly Func<TopoCaravanState> _getCaravans;
 
     readonly float[,] _heights = new float[MaxN, MaxN];
     readonly bool[,] _off = new bool[MaxN, MaxN];   // cells outside the world: not drawn
     int _n = MeshN;       // grid size of the current mode
     readonly List<TopoBeacon> _beacons = [];
+    TopoWarState _war = TopoWarState.Unavailable;
+    TopoCaravanState _caravans = TopoCaravanState.Unavailable;
+    readonly Dictionary<string, int> _factionSlot = new(StringComparer.Ordinal);
+    readonly Dictionary<string, char> _factionTag = new(StringComparer.Ordinal);
+    readonly HashSet<char> _usedTags = [];
+    bool _warLayer;
+    bool _caravanLayer;
+    double _sinceWar, _sinceCaravans;
+    const int MaxWarPlaces = 2048;
+    const int MaxCaravans = 512;
+
+    static readonly (byte R, byte G, byte B)[] s_factionPalette =
+    [
+        (245, 200, 65),  // gold
+        (235, 75, 65),   // crimson
+        (75, 225, 240),  // cyan
+        (95, 225, 115),  // emerald
+        (195, 125, 245), // violet
+        (245, 145, 55),  // orange
+        (115, 175, 250), // sky
+        (190, 235, 75),  // lime
+        (245, 105, 195), // magenta
+        (220, 195, 145), // sand
+        (245, 130, 120), // coral
+        (115, 240, 195), // mint
+    ];
     Vector2 _centerXz;     // the map's centre, world units (x, z)
     float _minH, _maxH;
     bool _liveTerrain;
     TopoHero? _hero;       // the selected character, refreshed twice a second
     float? _heroGround;    // the ground under them (the camera rig's GroundAt), units
     bool _dirty;           // the view moved: resample soon (throttled)
-    double _sinceSample, _sinceHero;
+    double _sinceSample, _sinceHero, _sinceHoverLook;
 
     int _spanIdx = 2; // default 1.5 km radius: a town and its neighbours
     int _renderMode = 1;  // 0 = VOXEL, 1 = MESH (smooth, the default), 2 = WIRE
@@ -64,17 +150,44 @@ public sealed class TopoMapGame : IRealtimeSession
         Func<TopoHero?>? getHero = null,
         Func<float, float, float?>? sampleHeight = null,
         Func<IReadOnlyList<TopoBeacon>>? getBeacons = null,
-        Func<IReadOnlyList<Vector2[]>>? getRoads = null)
+        Func<IReadOnlyList<Vector2[]>>? getRoads = null,
+        Func<TopoWarState>? getWar = null,
+        bool warMode = false,
+        Func<TopoCaravanState>? getCaravans = null,
+        bool caravanMode = false)
     {
         _getHero = getHero ?? (() => null);
         _sampleHeight = sampleHeight ?? ((_, _) => null);
         _getBeacons = getBeacons ?? (() => []);
         _getRoads = getRoads ?? (() => []);
+        _getWar = getWar ?? (() => TopoWarState.Unavailable);
+        _getCaravans = getCaravans ?? (() => TopoCaravanState.Unavailable);
+        _warLayer = warMode;
+        _caravanLayer = caravanMode;
         RefreshHero();
-        if (_hero is { } h) _centerXz = new Vector2(h.Pos.X, h.Pos.Z);
+        if (warMode)
+        {
+            _spanIdx = 4;               // world zoom (15 km radius, 29.5 km across)
+            _centerXz = Vector2.Zero;
+        }
+        else if (_hero is { } h)
+        {
+            _centerXz = new Vector2(h.Pos.X, h.Pos.Z);
+        }
+        RefreshWar();
+        if (caravanMode) RefreshCaravans();
         Resample();
         Render();
     }
+
+    public bool WarLayer => _warLayer;
+    public int WarHeldCount { get; private set; }
+    public int WarSiegeCount { get; private set; }
+    public string WarStatusLine { get; private set; } = "";
+    /// <summary>Returns the stable palette colour assigned to a faction key for this session (for checks).</summary>
+    public (byte R, byte G, byte B) FactionColourOf(string holderKey) => s_factionPalette[FactionSlot(holderKey, holderKey)];
+    /// <summary>Returns the monochrome-readable 1-char badge assigned to a faction key for this session (for checks).</summary>
+    public char FactionBadgeOf(string holderKey) => _factionTag.TryGetValue(holderKey, out char ch) ? ch : '?';
 
     public int RenderMode => _renderMode;
     /// <summary>The view radius in metres.</summary>
@@ -90,7 +203,7 @@ public sealed class TopoMapGame : IRealtimeSession
     public bool EastEdgeHigher => _heights[_n - 1, _n / 2] > _heights[0, _n / 2];
     public bool LiveTerrain => _liveTerrain;
 
-    public string Prompt => "map> ";
+    public string Prompt => _warLayer ? "map3d> " : "map> ";
     public bool Done => _done;
     public bool LargeScreen => _large;
     public FrameBuffer? Frame => _rgba is null ? _fb : null;
@@ -100,13 +213,98 @@ public sealed class TopoMapGame : IRealtimeSession
 
     public string HudLine => _bannerTimer > 0 && _banner.Length > 0
         ? _banner
-        : " " + (HeroReadout() is { } r ? r.State + " " + r.Height : "NO CHARACTER") + " | IJKL PAN C HOME ZX ZOOM Q";
+        : _hovered is { } at ? $" {MapPick.Format(at)}   SHIFT+CLICK: COPY + STRIKE TARGET"
+        : _warLayer && WarStatusLine.Length > 0 ? " " + WarStatusLine + " | T WAR  IJKL PAN  ZX ZOOM  Q"
+        : " " + (HeroReadout() is { } r ? r.State + " " + r.Height : "NO CHARACTER") + " | T WAR IJKL PAN C HOME ZX ZOOM Q";
 
     public IEnumerable<Line> Start() => [];
     public IEnumerable<Line> Input(string line) => [];
     public void Close() => _done = true;
 
     void Flash(string msg) { _banner = msg; _bannerTimer = 1.6; }
+
+    // ---- coordinates off the picture ------------------------------------------------------------------------------------------------------
+
+    /// <summary>A Shift+clicked spot (world x, z): the game side copies it and sets the strike target, and answers with the banner's words.</summary>
+    public Func<Vector2, string>? Picked;
+    Vector2? _hovered;
+    float _hoverU = -1f, _hoverV = -1f;
+
+    public void Hover(float u, float v)
+    {
+        _hoverU = u;
+        _hoverV = v;
+        _hovered = WorldAt(u, v, out var at) ? at : null;
+    }
+
+    public void ShiftClick(float u, float v)
+    {
+        if (_done || !WorldAt(u, v, out var at)) return;
+        _autoOrbit = false;
+        Flash(Picked?.Invoke(at) ?? " " + MapPick.Format(at));
+        _bannerTimer = 3.0;
+    }
+
+    /// <summary>Where a world point stands in the picture now (u, v 0..1), for the offline check. False off the map.</summary>
+    public bool PlaceOf(Vector2 world, out float u, out float v)
+    {
+        u = v = -1f;
+        if (_rot is null || !CellOf(world.X, world.Y, out float fx, out float fz)) return false;
+        var p = _rot(new Vector3(fx * _cell - _half, LocalY(fx, fz), fz * _cell - _half));
+        if (!_raster.ProjectPoint(p, out float px, out float py, out _)) return false;
+        u = px / (_rgba?.Width ?? FrameBuffer.Width);
+        v = py / (_rgba?.Height ?? FrameBuffer.Height);
+        return true;
+    }
+
+    /// <summary>The ground under a place of the picture (u, v 0..1): the front-most triangle of the terrain mesh drawn there. False over the
+    /// header or footer, the sky, or ground outside the world.</summary>
+    public bool WorldAt(float u, float v, out Vector2 world)
+    {
+        world = default;
+        if (!(u >= 0f && u < 1f && v >= 0f && v < 1f) || _rot is null) return false;
+        float w = _rgba?.Width ?? FrameBuffer.Width, h = _rgba?.Height ?? FrameBuffer.Height;
+        float px = u * w, py = v * h;
+        if (_rgba is not null && (py < 24f || py >= 196f)) return false;   // the header and the legend lie over the land
+        int n = _n;
+        var at = new (float X, float Y, float Depth, bool Ok)[n * n];
+        for (int gz = 0; gz < n; gz++)
+            for (int gx = 0; gx < n; gx++)
+            {
+                var p = _rot(new Vector3(gx * _cell - _half, NormH(gx, gz) * HeightScale, gz * _cell - _half));
+                bool ok = _raster.ProjectPoint(p, out float x, out float y, out float depth) && depth > 0f;
+                at[gz * n + gx] = (x, y, depth, ok && !_off[gx, gz]);
+            }
+        float best = float.MaxValue, bestX = 0f, bestZ = 0f;
+        void Try(int ax, int az, int bx, int bz, int cx, int cz)
+        {
+            var a = at[az * n + ax]; var b = at[bz * n + bx]; var c = at[cz * n + cx];
+            if (!a.Ok || !b.Ok || !c.Ok) return;
+            float area = (b.X - a.X) * (c.Y - a.Y) - (c.X - a.X) * (b.Y - a.Y);
+            if (MathF.Abs(area) < 1e-6f) return;
+            float wb = ((px - a.X) * (c.Y - a.Y) - (c.X - a.X) * (py - a.Y)) / area;
+            float wc = ((b.X - a.X) * (py - a.Y) - (px - a.X) * (b.Y - a.Y)) / area;
+            float wa = 1f - wb - wc;
+            if (wa < -1e-4f || wb < -1e-4f || wc < -1e-4f) return;
+            // perspective: what is straight on the ground is not straight on the screen
+            float ia = wa / a.Depth, ib = wb / b.Depth, ic = wc / c.Depth, sum = ia + ib + ic;
+            float depth = 1f / sum;
+            if (!(depth < best)) return;
+            best = depth;
+            bestX = (ax * ia + bx * ib + cx * ic) / sum;
+            bestZ = (az * ia + bz * ib + cz * ic) / sum;
+        }
+        for (int gz = 0; gz < n - 1; gz++)
+            for (int gx = 0; gx < n - 1; gx++)
+            {
+                Try(gx, gz, gx + 1, gz, gx + 1, gz + 1);
+                Try(gx, gz, gx + 1, gz + 1, gx, gz + 1);
+            }
+        if (best == float.MaxValue) return false;
+        float span = SpanUnits;
+        world = new Vector2(_centerXz.X + (bestX / (n - 1) * 2f - 1f) * span, _centerXz.Y - (bestZ / (n - 1) * 2f - 1f) * span);
+        return MathF.Abs(world.X) <= WorldEdge && MathF.Abs(world.Y) <= WorldEdge;
+    }
 
     // ---- the selected character ---------------------------------------------------------------------------------------------------------
 
@@ -318,6 +516,16 @@ public sealed class TopoMapGame : IRealtimeSession
                 _large = !_large;
                 Flash(_large ? " CRT: LARGE (85%)" : " CRT: COMPACT BEZEL");
                 break;
+            case 't':
+                _warLayer = !_warLayer;
+                if (_warLayer) RefreshWar();
+                Flash(_warLayer ? " WAR LAYER: ON" : " WAR LAYER: OFF");
+                break;
+            case 'g':
+                _caravanLayer = !_caravanLayer;
+                if (_caravanLayer) RefreshCaravans();
+                Flash(_caravanLayer ? " CARAVAN LAYER: ON" : " CARAVAN LAYER: OFF");
+                break;
         }
         Render();
         return false;
@@ -349,8 +557,11 @@ public sealed class TopoMapGame : IRealtimeSession
         if (_bannerTimer > 0) _bannerTimer = Math.Max(0, _bannerTimer - fdt);
         if (_autoOrbit) _yaw += fdt * 0.42f;
         if (_sinceHero >= 0.5) { _sinceHero = 0; RefreshHero(); }
+        if (_warLayer && (_sinceWar += dt) >= 1.0) { _sinceWar = 0; RefreshWar(); }
+        if (_caravanLayer && (_sinceCaravans += dt) >= 1.0) { _sinceCaravans = 0; RefreshCaravans(); }
         if (_dirty && _sinceSample >= 0.12) Resample();   // a held pan key resamples a few times a second, not on every repeat
         Render();
+        if (_hoverU >= 0f && (_sinceHoverLook += dt) >= 0.15) { _sinceHoverLook = 0; Hover(_hoverU, _hoverV); }   // the land moved under the pointer
     }
 
     // ---- drawing --------------------------------------------------------------------------------------------------------------------------
@@ -566,6 +777,7 @@ public sealed class TopoMapGame : IRealtimeSession
         }
 
         DrawStandIns(Rot, cell, half);
+        if (_warLayer && _rgba is null) DrawWar3DFallback(Rot, cell, half);
 
         // the selected character: a pulsing cyan pillar and a spinning diamond, exactly where they stand
         bool heroOnMap = false;
@@ -582,11 +794,372 @@ public sealed class TopoMapGame : IRealtimeSession
         if (_rgba is not null)
         {
             DrawMarkers();
+            if (_warLayer) DrawWarOverlay();
+            if (_caravanLayer) DrawCaravanOverlay();
             DrawCompass();
             DrawHud(heroOnMap);
             _rgba.Commit();
         }
         else _fb.Commit();
+    }
+
+    // ---- Dustlife 3D war layer & SupplyLines live caravans --------------------------------------------------------------------------------
+
+    public bool CaravanLayer => _caravanLayer;
+    public int CaravanCount { get; private set; }
+    public int WarBandCount { get; private set; }
+    public int WarPlanCount { get; private set; }
+
+    void RefreshWar()
+    {
+        try { _war = _getWar(); }
+        catch (Exception e) when (e is not OutOfMemoryException) { _war = TopoWarState.Unavailable; }
+    }
+
+    void RefreshCaravans()
+    {
+        try { _caravans = _getCaravans(); }
+        catch (Exception e) when (e is not OutOfMemoryException) { _caravans = TopoCaravanState.Unavailable; }
+    }
+
+    static string CleanLabel(string? raw, int maxLen)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return "";
+        Span<char> buf = stackalloc char[Math.Min(maxLen, raw.Length)];
+        int n = 0;
+        for (int i = 0; i < raw.Length && n < buf.Length; i++)
+        {
+            char ch = raw[i];
+            if (ch < ' ' || ch > '~') continue;
+            buf[n++] = char.ToUpperInvariant(ch);
+        }
+        return new string(buf[..n]).Trim();
+    }
+
+    int FactionSlot(string key, string displayName)
+    {
+        if (_factionSlot.TryGetValue(key, out int slot)) return slot;
+        // Stable deterministic hash into palette; prefer an unused slot if one exists so top holders stay distinct
+        uint h = 2166136261u;
+        for (int i = 0; i < key.Length; i++) h = (h ^ key[i]) * 16777619u;
+        int start = (int)(h % (uint)s_factionPalette.Length);
+        slot = start;
+        for (int k = 0; k < s_factionPalette.Length; k++)
+        {
+            int cand = (start + k) % s_factionPalette.Length;
+            if (!_factionSlot.ContainsValue(cand)) { slot = cand; break; }
+        }
+        _factionSlot[key] = slot;
+
+        // Assign a distinct 1-char monochrome-readable badge from the faction's display name (or key)
+        string clean = CleanLabel(displayName, 24);
+        if (clean.Length == 0) clean = CleanLabel(key, 24);
+        char tag = '?';
+        for (int i = 0; i < clean.Length; i++)
+        {
+            char c = clean[i];
+            if (char.IsAsciiLetterOrDigit(c) && _usedTags.Add(c)) { tag = c; break; }
+        }
+        if (tag == '?')
+        {
+            const string fallback = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+            for (int i = 0; i < fallback.Length; i++)
+                if (_usedTags.Add(fallback[i])) { tag = fallback[i]; break; }
+        }
+        _factionTag[key] = tag;
+        return slot;
+    }
+
+    /// <summary>3D columns in the 160x115 fallback framebuffer when RgbaBuffer is unavailable.</summary>
+    void DrawWar3DFallback(Func<Vector3, Vector3> Rot, float cell, float half)
+    {
+        if (!_war.Available || !_war.Active || _war.Places is null) return;
+        int count = Math.Min(_war.Places.Count, MaxWarPlaces);
+        for (int i = 0; i < count; i++)
+        {
+            var p = _war.Places[i];
+            if (string.IsNullOrWhiteSpace(p.HolderKey) || !float.IsFinite(p.X) || !float.IsFinite(p.Z)) continue;
+            if (MathF.Abs(p.X) > WorldEdge || MathF.Abs(p.Z) > WorldEdge) continue;
+            if (!CellOf(p.X, p.Z, out float fx, out float fz)) continue;
+            int gx = Math.Clamp((int)MathF.Round(fx), 0, _n - 1), gz = Math.Clamp((int)MathF.Round(fz), 0, _n - 1);
+            if (_off[gx, gz]) continue;
+            float baseY = LocalY(fx, fz);
+            float h = string.Equals(p.Kind, "base", StringComparison.OrdinalIgnoreCase) ? 0.55f : 0.35f;
+            var ramp = p.Besieged ? MatRamp.Crimson : (MatRamp)(FactionSlot(p.HolderKey, p.HolderName) % 4);
+            _raster.Box(_fb, Rot(new Vector3(fx * cell - half, baseY + h * 0.5f, fz * cell - half)),
+                new Vector3(0.05f, h * 0.5f, 0.05f), albedo: 1f, emissive: p.Besieged ? 0.95f : 0.55f, ramp: ramp);
+        }
+    }
+
+    static void DrawRing(RgbaBuffer g, int cx, int cy, int radius, byte r, byte gr, byte b)
+    {
+        const int segs = 20;
+        int px = cx + radius, py = cy;
+        for (int i = 1; i <= segs; i++)
+        {
+            float a = i * (MathF.PI * 2f / segs);
+            int nx = cx + (int)MathF.Round(MathF.Cos(a) * radius);
+            int ny = cy + (int)MathF.Round(MathF.Sin(a) * radius);
+            Line(g, px, py, nx, ny, r, gr, b);
+            px = nx; py = ny;
+        }
+    }
+
+    /// <summary>Draws held-place flags/columns, pulsing siege rings, and the top-holders legend (readable in both colour and monochrome).</summary>
+    void DrawWarOverlay()
+    {
+        var g = _rgba!;
+        WarHeldCount = 0;
+        WarSiegeCount = 0;
+        WarBandCount = 0;
+        WarPlanCount = 0;
+        if (!_war.Available)
+        {
+            WarStatusLine = "WAR LAYER: DUSTLIFE NOT LOADED";
+            UltimaAtlas.FillRect(g, 4, 27, 196, 13, 10, 16, 20);
+            UltimaAtlas.DrawText(g, 7, 30, WarStatusLine, 240, 195, 110);
+            return;
+        }
+        var places = _war.Places;
+        var bands = _war.Bands;
+        var plans = _war.Plans;
+        bool anyData = (places is { Count: > 0 }) || (bands is { Count: > 0 }) || (plans is { Count: > 0 });
+        if (!_war.Active || !anyData)
+        {
+            WarStatusLine = "WAR LAYER: NO ACTIVE WAR";
+            UltimaAtlas.FillRect(g, 4, 27, 160, 13, 10, 16, 20);
+            UltimaAtlas.DrawText(g, 7, 30, WarStatusLine, 240, 195, 110);
+            return;
+        }
+
+        int limit = places is null ? 0 : Math.Min(places.Count, MaxWarPlaces);
+        var counts = new Dictionary<string, (string Name, int Held, int Sieges)>(StringComparer.Ordinal);
+        var valid = new List<TopoWarPlace>();
+
+        for (int i = 0; i < limit; i++)
+        {
+            var p = places![i];
+            if (!float.IsFinite(p.X) || !float.IsFinite(p.Z) || MathF.Abs(p.X) > WorldEdge || MathF.Abs(p.Z) > WorldEdge) continue;
+            string hk = p.HolderKey ?? "";
+            bool hasHolder = !string.IsNullOrWhiteSpace(hk);
+            if (hasHolder)
+            {
+                WarHeldCount++;
+                string disp = string.IsNullOrWhiteSpace(p.HolderName) ? hk : p.HolderName;
+                if (counts.TryGetValue(hk, out var cur))
+                    counts[hk] = (cur.Name, cur.Held + 1, cur.Sieges + (p.Besieged ? 1 : 0));
+                else
+                    counts[hk] = (disp, 1, p.Besieged ? 1 : 0);
+                if (p.Besieged) WarSiegeCount++;
+                valid.Add(p);
+            }
+            else if (p.Besieged)
+            {
+                WarSiegeCount++;
+                valid.Add(p);
+            }
+        }
+
+        if (WarHeldCount == 0 && WarSiegeCount == 0 && (bands is null || bands.Count == 0) && (plans is null || plans.Count == 0))
+        {
+            WarStatusLine = "WAR LAYER: NO HELD PLACES";
+            UltimaAtlas.FillRect(g, 4, 27, 166, 13, 10, 16, 20);
+            UltimaAtlas.DrawText(g, 7, 30, WarStatusLine, 240, 195, 110);
+            return;
+        }
+
+        // Assign palette slots & monochrome tags biggest holders first so top factions never exhaust A-Z/0-9
+        var ranked = counts
+            .OrderByDescending(kv => kv.Value.Held)
+            .ThenBy(kv => kv.Key, StringComparer.Ordinal)
+            .ToList();
+        foreach (var kv in ranked) FactionSlot(kv.Key, kv.Value.Name);
+
+        var visible = new List<(TopoWarPlace P, int X, int Y, int Slot)>();
+        foreach (var p in valid)
+        {
+            if (!ScreenOf(p.X, p.Z, 0.14f, out int sx, out int sy)) continue;
+            int slot = string.IsNullOrWhiteSpace(p.HolderKey) ? -1 : FactionSlot(p.HolderKey, p.HolderName);
+            visible.Add((p, sx, sy, slot));
+        }
+
+        WarStatusLine = $"WAR: {WarHeldCount} HELD, {WarSiegeCount} SIEGE{(WarSiegeCount == 1 ? "" : "S")}";
+
+        // Draw columns / flags per held place (sort by Y so closer markers draw in front)
+        visible.Sort((a, b) => a.Y.CompareTo(b.Y));
+        bool wide = Span > 5000f;   // at world zoom, slim columns + compact flags keep terrain readable
+        float pulse = 0.5f + 0.5f * MathF.Sin((float)_time * 6f);
+        int siegeR = 6 + (int)MathF.Round(pulse * 5f);
+
+        foreach (var (p, sx, sy, slot) in visible)
+        {
+            if (slot >= 0)
+            {
+                var (cr, cg, cb) = s_factionPalette[slot];
+                bool isBase = string.Equals(p.Kind, "base", StringComparison.OrdinalIgnoreCase);
+                bool isRes = string.Equals(p.Kind, "resource", StringComparison.OrdinalIgnoreCase);
+
+                if (wide && !isBase && !p.Besieged)
+                {
+                    // Slim coloured column for minor territory/resource/lair at world zoom so terrain shows through
+                    int ch = isRes ? 6 : 4;
+                    int ty = Math.Max(26, sy - ch);
+                    UltimaAtlas.FillRect(g, sx - 1, ty, 3, sy - ty + 1, 0, 0, 0);
+                    UltimaAtlas.FillRect(g, sx, ty, 1, sy - ty + 1, cr, cg, cb);
+                }
+                else
+                {
+                    int poleH = wide ? (isBase ? 9 : 7) : (isBase ? 13 : isRes ? 10 : 8);
+                    int topY = Math.Max(26, sy - poleH);
+
+                    // Dark shadow + vertical flagpole + bright base pip
+                    UltimaAtlas.FillRect(g, sx - 1, topY, 3, sy - topY + 1, 0, 0, 0);
+                    UltimaAtlas.FillRect(g, sx, topY, 1, sy - topY + 1, 235, 235, 235);
+                    UltimaAtlas.FillRect(g, sx - 1, sy - 1, 3, 2, cr, cg, cb);
+
+                    // Pennant flag in faction colour with dark border + monochrome-readable pattern/tag
+                    int fw = wide ? 5 : (isBase ? 9 : 7);
+                    int fh = wide ? 4 : (isBase ? 7 : 5);
+                    UltimaAtlas.FillRect(g, sx + 1, topY - 1, fw + 2, fh + 2, 0, 0, 0);
+                    UltimaAtlas.FillRect(g, sx + 1, topY, fw, fh, cr, cg, cb);
+                    if ((slot & 1) == 1) UltimaAtlas.FillRect(g, sx + 1, topY + fh / 2, fw, 1, 15, 15, 15);
+                    if ((slot & 2) == 2) UltimaAtlas.FillRect(g, sx + 1 + fw / 2, topY, 1, fh, 250, 250, 250);
+                    if (!wide && isBase && _factionTag.TryGetValue(p.HolderKey, out char tag))
+                    {
+                        int tx = sx + fw + 3, ty = topY;
+                        if (tx + 6 < 316)
+                        {
+                            UltimaAtlas.DrawText(g, tx + 1, ty + 1, tag.ToString(), 0, 0, 0);
+                            UltimaAtlas.DrawText(g, tx, ty, tag.ToString(), cr, cg, cb);
+                        }
+                    }
+                }
+            }
+
+            if (p.Besieged)
+            {
+                // Pulsing siege ring (double ring + '!' marker so monochrome mode clearly distinguishes sieges)
+                DrawRing(g, sx, sy, siegeR + 1, 0, 0, 0);
+                DrawRing(g, sx, sy, siegeR, 255, (byte)(70 + (int)(pulse * 120)), 50);
+                if (siegeR >= 8) DrawRing(g, sx, sy, Math.Max(3, siegeR - 3), 255, 240, 210);
+                UltimaAtlas.DrawText(g, sx - 2, sy - 19, "!", 0, 0, 0);
+                UltimaAtlas.DrawText(g, sx - 3, sy - 20, "!", 255, 245, 120);
+            }
+        }
+
+        // Marching Dustlife war bands (chevrons in faction colour; bright white core if live squad)
+        if (bands is { Count: > 0 })
+        {
+            int blim = Math.Min(bands.Count, MaxWarPlaces);
+            for (int i = 0; i < blim; i++)
+            {
+                var b = bands[i];
+                if (!float.IsFinite(b.X) || !float.IsFinite(b.Z) || MathF.Abs(b.X) > WorldEdge || MathF.Abs(b.Z) > WorldEdge) continue;
+                WarBandCount++;
+                if (!ScreenOf(b.X, b.Z, 0.16f, out int bx, out int by)) continue;
+                int slot = string.IsNullOrWhiteSpace(b.FactionKey) ? 0 : FactionSlot(b.FactionKey, b.FactionName);
+                var (cr, cg, cb) = s_factionPalette[slot];
+                UltimaAtlas.FillRect(g, bx - 3, by - 2, 7, 5, 0, 0, 0);
+                UltimaAtlas.FillRect(g, bx - 2, by - 1, 5, 3, cr, cg, cb);
+                if (b.LiveSquad) UltimaAtlas.FillRect(g, bx - 1, by, 3, 1, 255, 255, 255);
+            }
+        }
+
+        // Planned attacks (pulsing target crosshair)
+        if (plans is { Count: > 0 })
+        {
+            int plim = Math.Min(plans.Count, 128);
+            byte pb = (byte)(130 + (int)(pulse * 125));
+            for (int i = 0; i < plim; i++)
+            {
+                var pl = plans[i];
+                if (!float.IsFinite(pl.X) || !float.IsFinite(pl.Z) || MathF.Abs(pl.X) > WorldEdge || MathF.Abs(pl.Z) > WorldEdge) continue;
+                WarPlanCount++;
+                if (!ScreenOf(pl.X, pl.Z, 0.18f, out int px, out int py)) continue;
+                Line(g, px - 4, py, px + 4, py, 255, pb, 70);
+                Line(g, px, py - 4, px, py + 4, 255, pb, 70);
+            }
+        }
+
+        // Short legend of the biggest holders (top 5)
+        var top = ranked.Take(5).ToList();
+
+        int extraRows = (WarSiegeCount > 0 ? 1 : 0) + (WarBandCount > 0 ? 1 : 0) + (WarPlanCount > 0 ? 1 : 0);
+        int rows = top.Count + extraRows;
+        int boxW = 114, boxH = 14 + rows * 10;
+        UltimaAtlas.FillRect(g, 3, 26, boxW, boxH, 8, 13, 17);
+        UltimaAtlas.FillRect(g, 3, 26, boxW, 1, 90, 135, 120);
+        UltimaAtlas.DrawText(g, 6, 29, "WAR HOLDERS", 150, 225, 200);
+
+        int ly = 39;
+        foreach (var kv in top)
+        {
+            int slot = FactionSlot(kv.Key, kv.Value.Name);
+            var (cr, cg, cb) = s_factionPalette[slot];
+            char tag = _factionTag.GetValueOrDefault(kv.Key, '?');
+            string nm = CleanLabel(kv.Value.Name, 9);
+            if (nm.Length == 0) nm = CleanLabel(kv.Key, 9);
+
+            UltimaAtlas.FillRect(g, 6, ly, 7, 7, cr, cg, cb);
+            if ((slot & 1) == 1) UltimaAtlas.FillRect(g, 6, ly + 3, 7, 1, 15, 15, 15);
+            UltimaAtlas.DrawText(g, 15, ly, $"{tag} {nm,-9} {kv.Value.Held,2}", 225, 235, 225);
+            ly += 10;
+        }
+        if (WarSiegeCount > 0)
+        {
+            byte sb = (byte)(150 + (int)(pulse * 105));
+            UltimaAtlas.DrawText(g, 6, ly, $"[!] {WarSiegeCount} BESIEGED", 255, sb, 90);
+            ly += 10;
+        }
+        if (WarBandCount > 0)
+        {
+            UltimaAtlas.DrawText(g, 6, ly, $"[^] {WarBandCount} MARCHING", 170, 235, 255);
+            ly += 10;
+        }
+        if (WarPlanCount > 0)
+        {
+            UltimaAtlas.DrawText(g, 6, ly, $"[+] {WarPlanCount} PLANNED", 255, 200, 110);
+        }
+    }
+
+    /// <summary>Draws live walking SupplyLines caravans (gold diamonds; magenta/cyan for smugglers) when [G] is toggled on.</summary>
+    void DrawCaravanOverlay()
+    {
+        var g = _rgba!;
+        CaravanCount = 0;
+        if (!_caravans.Available)
+        {
+            UltimaAtlas.FillRect(g, 122, 27, 150, 13, 10, 16, 20);
+            UltimaAtlas.DrawText(g, 125, 30, "CARAVANS: NO SUPPLY", 240, 195, 110);
+            return;
+        }
+        var list = _caravans.Caravans;
+        if (!_caravans.Active || list is null || list.Count == 0)
+        {
+            UltimaAtlas.FillRect(g, 122, 27, 116, 13, 10, 16, 20);
+            UltimaAtlas.DrawText(g, 125, 30, "CARAVANS: NONE", 180, 205, 185);
+            return;
+        }
+        int lim = Math.Min(list.Count, MaxCaravans);
+        for (int i = 0; i < lim; i++)
+        {
+            var c = list[i];
+            if (!float.IsFinite(c.X) || !float.IsFinite(c.Z) || MathF.Abs(c.X) > WorldEdge || MathF.Abs(c.Z) > WorldEdge) continue;
+            CaravanCount++;
+            if (!ScreenOf(c.X, c.Z, 0.16f, out int cx, out int cy)) continue;
+            byte cr = c.Smuggler ? (byte)255 : (byte)250;
+            byte cg = c.Smuggler ? (byte)110 : (byte)220;
+            byte cb = c.Smuggler ? (byte)230 : (byte)70;
+            // Crisp diamond icon with dark border
+            for (int dy = -2; dy <= 2; dy++)
+            {
+                int w = 2 - Math.Abs(dy);
+                UltimaAtlas.FillRect(g, cx - w - 1, cy + dy, 2 * w + 3, 1, 0, 0, 0);
+                UltimaAtlas.FillRect(g, cx - w, cy + dy, 2 * w + 1, 1, cr, cg, cb);
+            }
+        }
+        UltimaAtlas.FillRect(g, 122, 27, 94, 13, 10, 16, 20);
+        UltimaAtlas.DrawText(g, 125, 30, $"CARAVANS: {CaravanCount}", 250, 225, 100);
     }
 
     /// <summary>Real size of a place in metres (radius), from the game's town sizes (town 250 m, village 94 m, ruins 88 m, outpost ~60 m, fort ~110 m).</summary>
@@ -813,6 +1386,6 @@ public sealed class TopoMapGame : IRealtimeSession
         Key(TopoKind.Fort, "FORT");
         Key(TopoKind.Squad, "YOU");
 
-        UltimaAtlas.DrawText(rgba, 4, 219, $"{ModeLabel} {Dist(Span)}  IJKL PAN  C HOME  ZX ZOOM  M WORLD", 120, 170, 140);
+        UltimaAtlas.DrawText(rgba, 4, 219, $"{ModeLabel} {Dist(Span)}  T WAR{(_warLayer ? "*" : "")} G CAR{(_caravanLayer ? "*" : "")}  IJKL PAN  ZX ZOOM", 120, 170, 140);
     }
 }

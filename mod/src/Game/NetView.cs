@@ -6,11 +6,12 @@ using System.Numerics;
 using System.Reflection;
 using System.Runtime.Loader;
 using Meitou.Modding;
+using PZA.NarkOS.Core;
 
 namespace PZA.NarkOS.Meitou;
 
-/// <summary>A player character as the map, the wrist unit and the scanner need it.</summary>
-public sealed record PlayerView(int Slot, string Name, Vector3 Position, float Science, int Faction);
+/// <summary>A player character as the map, the wrist unit, the scanner, and Tier 2 auth need it.</summary>
+public sealed record PlayerView(int Slot, string Name, Vector3 Position, float Science, int Faction, bool IsSkeleton = false, string[]? Tokens = null);
 
 /// <summary>A player character sitting on the casino computer's stool.</summary>
 public sealed record SitterView(int Slot, string Site, Vector3 Position, int Faction);
@@ -21,21 +22,27 @@ public sealed record NetView(TerminalView[] Terminals, CameraView[] Cameras, Bas
 {
     /// <summary>Lab ids already drained in this world, so a joined player's scanner says so.</summary>
     public string[] Breached { get; init; } = [];
+    /// <summary>A server admin switched NarkOS's world features off.</summary>
+    public bool Off { get; init; }
+    /// <summary>Recent NarkoNet multiplayer chat lines broadcast across all seated players.</summary>
+    public NarkoChatLine[] Chat { get; init; } = [];
 
     const int MaxRows = 4096;
-    const byte Format = 2;
+    const byte Format = 4;
 
     public void Write(BinaryWriter w)
     {
         w.Write(Format);
-        List(w, Terminals, t => { w.Write(t.Site); w.Write(t.Name); w.Write(t.Cores); Vec(w, t.Position); w.Write(t.Faction); });
+        List(w, Terminals, t => { w.Write(t.Site); w.Write(t.Name); w.Write(t.Cores); Vec(w, t.Position); w.Write(t.Faction); List(w, t.Tokens ?? [], w.Write); });
         List(w, Cameras, c => { w.Write(c.Site); w.Write(c.Name); Vec(w, c.Position); Rot(w, c.Rotation); w.Write(c.Offline); w.Write(c.Faction); });
         List(w, Gates, g => { w.Write(g.BuildingId); w.Write(g.Label); w.Write(g.Open); w.Write(g.Locked); Vec(w, g.Position); Rot(w, g.Rotation); w.Write(g.IsGate); w.Write(g.Faction); });
         List(w, Alerts, a => { w.Write(a.NodeName); w.Write(a.Bearing); w.Write(a.Distance); w.Write(a.Count); w.Write(a.Faction); });
         List(w, Wearers, x => { w.Write(x.Slot); w.Write(x.Name); Vec(w, x.Position); w.Write(x.Faction); });
-        List(w, Players, p => { w.Write(p.Slot); w.Write(p.Name); Vec(w, p.Position); w.Write(p.Science); w.Write(p.Faction); });
+        List(w, Players, p => { w.Write(p.Slot); w.Write(p.Name); Vec(w, p.Position); w.Write(p.Science); w.Write(p.Faction); w.Write(p.IsSkeleton); List(w, p.Tokens ?? [], w.Write); });
         List(w, Sitters, s => { w.Write(s.Slot); w.Write(s.Site); Vec(w, s.Position); w.Write(s.Faction); });
         List(w, Breached, w.Write);
+        w.Write(Off);
+        List(w, Chat ?? [], c => { w.Write(c.Channel); w.Write(c.From); w.Write(c.Text); w.Write(c.Seq); });
     }
 
     public static NetView Read(BinaryReader r)
@@ -43,21 +50,25 @@ public sealed record NetView(TerminalView[] Terminals, CameraView[] Cameras, Bas
         byte format = r.ReadByte();
         if (format != Format) throw new InvalidDataException($"NarkOS view format {format}, this build reads {Format}");
         return new(
-            Rows(r, () => new TerminalView(r.ReadString(), r.ReadString(), r.ReadInt32(), Vec(r), r.ReadInt32())),
+            Rows(r, () => new TerminalView(r.ReadString(), r.ReadString(), r.ReadInt32(), Vec(r), r.ReadInt32()) { Tokens = Rows(r, r.ReadString) }),
             Rows(r, () => new CameraView(r.ReadString(), r.ReadString(), Vec(r), Rot(r), r.ReadBoolean(), r.ReadInt32())),
             Rows(r, () => new BaseControl.GateView(r.ReadString(), r.ReadString(), r.ReadBoolean(), r.ReadBoolean(), Vec(r), Rot(r), r.ReadBoolean(), r.ReadInt32())),
             Rows(r, () => new BaseControl.ContactGroup(r.ReadString(), r.ReadString(), r.ReadSingle(), r.ReadInt32(), r.ReadInt32())),
             Rows(r, () => new WristWearer(r.ReadInt32(), r.ReadString(), Vec(r), r.ReadInt32())),
-            Rows(r, () => new PlayerView(r.ReadInt32(), r.ReadString(), Vec(r), r.ReadSingle(), r.ReadInt32())),
+            Rows(r, () => new PlayerView(r.ReadInt32(), r.ReadString(), Vec(r), r.ReadSingle(), r.ReadInt32(), r.ReadBoolean(), Rows(r, r.ReadString) is { Length: > 0 } pt ? pt : null)),
             Rows(r, () => new SitterView(r.ReadInt32(), r.ReadString(), Vec(r), r.ReadInt32())))
-        { Breached = Rows(r, r.ReadString) };
+        {
+            Breached = Rows(r, r.ReadString),
+            Off = r.ReadBoolean(),
+            Chat = Rows(r, () => new NarkoChatLine(r.ReadString(), r.ReadString(), r.ReadString(), r.ReadInt64())),
+        };
     }
 
     /// <summary>Only one faction's things: in a clans game a player sees their own (in coop everyone shares one faction).</summary>
     public NetView For(int faction) => faction < 0 ? this : new(
         [.. Terminals.Where(x => x.Faction == faction)], [.. Cameras.Where(x => x.Faction == faction)], [.. Gates.Where(x => x.Faction == faction)],
         [.. Alerts.Where(x => x.Faction == faction || x.Faction < 0)], [.. Wearers.Where(x => x.Faction == faction)],
-        [.. Players.Where(x => x.Faction == faction)], [.. Sitters.Where(x => x.Faction == faction)]) { Breached = Breached };
+        [.. Players.Where(x => x.Faction == faction)], [.. Sitters.Where(x => x.Faction == faction)]) { Breached = Breached, Off = Off, Chat = Chat };
 
     static void List<T>(BinaryWriter w, T[] rows, Action<T> one)
     {
@@ -70,6 +81,7 @@ public sealed record NetView(TerminalView[] Terminals, CameraView[] Cameras, Bas
     {
         int n = r.ReadInt32();
         if (n is < 0 or > MaxRows) throw new InvalidDataException("NarkOS view: bad row count " + n);
+        if (n == 0) return [];
         var rows = new T[n];
         for (int i = 0; i < n; i++) rows[i] = one();
         return rows;
@@ -105,7 +117,7 @@ public static class NetLink
     public const string NotAvailable = "Not available in multiplayer (joined game).";
 
     /// <summary>Said once on the terminal in a joined game: what stays on this machine.</summary>
-    public const string JoinNote = "MULTIPLAYER: 'strike', 'maint' and 'con' are off; lab pings and program progress are not saved.";
+    public const string JoinNote = "MULTIPLAYER: 'strike', 'drone', 'maint' and 'con' are off; lab pings and program progress are not saved.";
 
     /// <summary>Register the view and the commands (in Initialize). False on a Meitou without the networked mod API.</summary>
     public static bool Register(ModContext context)
@@ -147,6 +159,7 @@ public static class NetLink
                 NarkOSMod.WorldStarted();
                 NarkOSMod.Log("multiplayer: joined player, the terminal reads the server's view");
             }
+            NarkOrgBridge.TakeRemoteExtras(extras);
             foreach (var extra in extras)
                 if (extra is NetView view)
                 {
@@ -178,6 +191,8 @@ public static class NetLink
         LabProbe.TakeRemote(v.Players);          // every time: the selection is this player's own and changes between views
         if (!fresh) return;
         LabProbe.MarkBreached(v.Breached);
+        LabProbe.TakeRemoteChat(v.Chat);
+        NetRules.SwitchedOff = v.Off;
         TerminalSystem.TakeRemote(v.Terminals, v.Cameras, v.Wearers);
         BaseControl.TakeRemote(v.Gates, v.Alerts);
         foreach (var s in v.Sitters)
@@ -197,6 +212,7 @@ public static class NetLink
         s_remote = false;
         s_seen = null;
         s_sitting.Clear();
+        NetRules.SwitchedOff = false;
         TerminalSystem.TakeRemote([], [], []);
         BaseControl.TakeRemote([], []);
     }

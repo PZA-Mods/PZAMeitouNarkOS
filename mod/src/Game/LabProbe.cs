@@ -6,7 +6,6 @@ using Meitou.Data.Gameplay;
 using Meitou.Data.Gameplay.Bodies;
 using Meitou.Modding;
 using Meitou.Simulation;
-using PZA.MeitouUi;
 using PZA.NarkOS.Core;
 
 namespace PZA.NarkOS.Meitou;
@@ -15,14 +14,24 @@ public static class LabProbe
 {
     static readonly object s_lock = new();
     static readonly LabScanner s_scanner = new();
+    static readonly MailBox s_mail = new();
     static LabSite[] s_sites = [];
     static Dictionary<string, int> s_liveCounts = new(StringComparer.Ordinal);
     static OperatorSnapshot s_operator = new("Unknown", 0f, 0f, 0f);
+    static bool s_operatorIsSkeleton;
+    static string[] s_operatorTokens = [];
     static Vector3? s_terminalPos;
     static (string Name, Vector3 Pos)? s_hero;
     static TopoBeacon[] s_mapSites = [];
     static Vector2[][] s_roads = [];
     static Vector3[] s_players = [];
+    static (CharacterId Id, string Name)[] s_squadMembers = [];
+    static TacSquadUnit[] s_squadUnits = [];
+    static readonly List<TacThreat> s_threats = [];
+    static TacThreatView[] s_threatViews = [];
+    static ThermalEmitter[] s_thermalEmitters = [];
+    static readonly Dictionary<int, long> s_lastThreatTick = [];
+    static double s_gameHour;
     static string? s_terminalSiteId;
     static long s_nextSample;
     static bool s_loadedFromSave;
@@ -35,6 +44,20 @@ public static class LabProbe
     public static IReadOnlyList<Vector2[]> MapRoads => s_roads;
     /// <summary>Where each of the player's characters stands (refreshed about once a game second).</summary>
     public static IReadOnlyList<Vector3> Players { get { lock (s_lock) return s_players; } }
+    /// <summary>Player squad units with live position, movement target, selection, and combat state for 'tacmap'.</summary>
+    public static IReadOnlyList<TacSquadUnit> SquadUnits { get { lock (s_lock) return s_squadUnits; } }
+    /// <summary>Living player squad members (CharacterId + Name) for 'roster' and 'flak'.</summary>
+    public static IReadOnlyList<(CharacterId Id, string Name)> SquadMembers { get { lock (s_lock) return s_squadMembers; } }
+    /// <summary>Persisted combat/KO threat sectors for 'tacmap'.</summary>
+    public static IReadOnlyList<TacThreatView> Threats { get { lock (s_lock) return s_threatViews; } }
+    /// <summary>Live 3D FLIR heat signatures for all living characters in the world (organics warm, Skeletons cool+CPU core).</summary>
+    public static IReadOnlyList<ThermalEmitter> ThermalEmitters { get { lock (s_lock) return s_thermalEmitters; } }
+    /// <summary>Latest sampled in-game hour for threat decay calculations.</summary>
+    public static double GameHour { get { lock (s_lock) return s_gameHour; } }
+    /// <summary>Active operator name, Skeleton race flag, and carried hardware tokens for Tier 1 / Tier 2 auth.</summary>
+    public static string OperatorName { get { lock (s_lock) return s_operator.Name; } }
+    public static bool OperatorIsSkeleton { get { lock (s_lock) return s_operatorIsSkeleton; } }
+    public static IReadOnlyList<string> OperatorTokens { get { lock (s_lock) return s_operatorTokens; } }
 
     static TopoKind? MapKind(TownType t) => t switch
     {
@@ -142,18 +165,29 @@ public static class LabProbe
     /// <summary>Remember the active built terminal's site id and world position (or clear when using the quick button).</summary>
     public static void SetTerminal(string? siteId, Vector3? pos) { lock (s_lock) { s_terminalSiteId = siteId; s_terminalPos = pos; } }
 
-    /// <summary>Reset per-save scanner state when a new world starts.</summary>
+    /// <summary>Reset per-save scanner and tacmap threat state when a new world starts.</summary>
     public static void ResetForNewWorld()
     {
         lock (s_lock)
         {
             s_scanner.Clear();
+            s_mail.ClearSent();
+            s_catwire.Clear();
+            s_plc.Clear();
+            s_vfs.LoadBytes(null);
+            s_threats.Clear();
+            s_threatViews = [];
+            s_lastThreatTick.Clear();
+            s_squadUnits = [];
+            s_squadMembers = [];
+            s_operatorIsSkeleton = false;
+            s_operatorTokens = [];
             s_loadedFromSave = false;
             s_nextSample = 0;
         }
     }
 
-    /// <summary>Restore saved lab states after NarkSave.Read finishes.</summary>
+    /// <summary>Restore saved lab and tacmap threat states after NarkSave.Read finishes.</summary>
     public static void LoadFromSave()
     {
         lock (s_lock)
@@ -161,6 +195,16 @@ public static class LabProbe
             s_scanner.Clear();
             if (NarkSave.Current.Get(LabScanner.SaveKey) is { } bytes)
                 s_scanner.LoadBytes(bytes);
+            s_mail.ClearSent();
+            if (NarkSave.Current.Get(MailBox.SaveKey) is { } mbytes)
+                s_mail.LoadBytes(mbytes);
+            s_catwire.LoadBytes(NarkSave.Current.Get(CatWireLedger.SaveKey));
+            s_plc.LoadBytes(NarkSave.Current.Get(OutpostPlc.SaveKey));
+            s_vfs.LoadBytes(NarkSave.Current.Get(NarkVfs.SaveKey));
+            s_threats.Clear();
+            if (NarkSave.Current.Get(TacMapData.SaveKey) is { } tbytes)
+                s_threats.AddRange(TacMapData.LoadBytes(tbytes));
+            s_threatViews = [.. s_threats.Select(t => new TacThreatView(t.X, t.Z, t.Intensity, t.Skirmishes, t.LastGameHour, t.Label))];
             s_loadedFromSave = true;
         }
     }
@@ -170,7 +214,7 @@ public static class LabProbe
     public static void TakeRemote(PlayerView[] players)
     {
         var selected = new HashSet<int>();
-        try { foreach (var id in PzaUi.SelectedCharacters()) selected.Add(id.Slot); }
+        try { foreach (var id in HostAccess.SelectedCharacters()) selected.Add(id.Slot); }
         catch (Exception e) when (e is not OutOfMemoryException) { }
         var best = players.OrderByDescending(p => selected.Contains(p.Slot)).ThenByDescending(p => p.Science).FirstOrDefault();
         lock (s_lock)
@@ -180,6 +224,8 @@ public static class LabProbe
             s_hero = (best.Name, best.Position);
             var origin = s_terminalPos ?? best.Position;
             s_operator = new OperatorSnapshot(best.Name, best.Science, origin.X, origin.Z);
+            s_operatorIsSkeleton = best.IsSkeleton;
+            s_operatorTokens = best.Tokens ?? [];
         }
     }
 
@@ -213,6 +259,8 @@ public static class LabProbe
 
     public static string[] Drained() { lock (s_lock) { EnsureSaveLoaded(); return [.. s_scanner.Drained.Order(StringComparer.Ordinal)]; } }
 
+    public static int DrainedCount() => Drained().Length;
+
     /// <summary>A joined player's scanner learns what the world already drained.</summary>
     public static void MarkBreached(string[] labIds)
     {
@@ -237,19 +285,71 @@ public static class LabProbe
 
         try
         {
-            var selected = PzaUi.SelectedCharacters().ToHashSet();
+            var selected = HostAccess.SelectedCharacters().ToHashSet();
             var table = world.Characters;
             string bestName = "Unknown";
             float bestSci = -1f;
             Vector3 bestPos = Vector3.Zero;
+            bool bestIsSkeleton = false;
+            string[] bestTokens = [];
             bool foundSelected = false;
             var players = new List<Vector3>();
+            var members = new List<(CharacterId Id, string Name)>();
+            var units = new List<TacSquadUnit>();
+            var thermals = new List<ThermalEmitter>(64);
+            double gameHour = world.GameHours;
+            bool threatsChanged = false;
 
             for (int s = 0; s < table.HighWater; s++)
             {
-                if (!table.Next[s].Alive || table.Cold(s) is not { IsPlayer: true } cold) continue;
-                players.Add(table.Next[s].Position);
-                bool isSel = selected.Contains(table.IdOf(s));
+                if (!table.Next[s].Alive || table.Cold(s) is not { } cold) continue;
+                var pos = table.Next[s].Position;
+
+                // Record combat / KO threat sectors for NarkOS 'tacmap'
+                bool ko = cold.Medical is { Unconscious: true };
+                bool isRobo = cold.Race is { IsRobot: true };
+                if (isRobo)
+                {
+                    thermals.Add(new ThermalEmitter(
+                        pos + new Vector3(0f, 11f, 0f), 5.5f, 16f,
+                        cold.InCombat ? 0.42f : 0.28f, Kind: 1));
+                }
+                else if (ko)
+                {
+                    thermals.Add(new ThermalEmitter(
+                        pos + new Vector3(0f, 3f, 0f), 7.5f, 6.5f, 0.62f, Kind: 2));
+                }
+                else
+                {
+                    thermals.Add(new ThermalEmitter(
+                        pos + new Vector3(0f, 10.5f, 0f), 6.5f, 17.5f,
+                        cold.InCombat ? 0.96f : 0.86f, Kind: 0));
+                }
+                if ((cold.InCombat || ko) && (!s_lastThreatTick.TryGetValue(s, out long prevT) || world.Tick - prevT >= 300))
+                {
+                    s_lastThreatTick[s] = world.Tick;
+                    float w = ko ? 1.8f : (cold.IsPlayer ? 1.2f : 0.7f);
+                    string lbl = cold.IsPlayer ? "SQUAD CLASH" : "HOSTILE CLASH";
+                    lock (s_lock) TacMapData.RecordThreat(s_threats, pos.X, pos.Z, w, gameHour, lbl);
+                    threatsChanged = true;
+                }
+
+                if (!cold.IsPlayer) continue;
+                players.Add(pos);
+                var cid = table.IdOf(s);
+                string cname = string.IsNullOrWhiteSpace(cold.Name) ? "SQD" : cold.Name;
+                members.Add((cid, cname));
+                bool isSel = selected.Contains(cid);
+                Vector2? tgt = table.Next[s].Velocity.LengthSquared() > 1f
+                    ? new Vector2(pos.X + table.Next[s].Velocity.X * 6f, pos.Z + table.Next[s].Velocity.Z * 6f)
+                    : null;
+                units.Add(new TacSquadUnit(
+                    cname,
+                    new Vector2(pos.X, pos.Z),
+                    tgt,
+                    isSel,
+                    cold.InCombat));
+
                 if (foundSelected && !isSel) continue;
                 float sci = cold.Stats?[StatsEnumerated.Science] ?? 0f;
                 if ((isSel && !foundSelected) || sci > bestSci)
@@ -257,11 +357,34 @@ public static class LabProbe
                     foundSelected = isSel;
                     bestSci = sci;
                     bestName = string.IsNullOrWhiteSpace(cold.Name) ? "Operator" : cold.Name;
-                    bestPos = table.Next[s].Position;
+                    bestPos = pos;
+                    bestIsSkeleton = cold.Race is { IsRobot: true };
+                    var toks = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    if (cold.Inventory is { } inv)
+                    {
+                        foreach (var it in inv.Items)
+                            if (LoreArchive.MatchToken(it.Record, it.Name) is { } tid)
+                                toks.Add(tid);
+                    }
+                    bestTokens = toks.Count > 0 ? [.. toks] : [];
                 }
             }
 
-            lock (s_lock) s_players = players.ToArray();
+            lock (s_lock)
+            {
+                s_players = players.ToArray();
+                s_squadMembers = members.ToArray();
+                s_squadUnits = units.ToArray();
+                s_thermalEmitters = thermals.ToArray();
+                s_gameHour = gameHour;
+                int before = s_threats.Count;
+                TacMapData.DecayThreats(s_threats, gameHour);
+                if (threatsChanged || s_threats.Count != before)
+                {
+                    s_threatViews = [.. s_threats.Select(t => new TacThreatView(t.X, t.Z, t.Intensity, t.Skirmishes, t.LastGameHour, t.Label))];
+                    NarkSave.Current.Set(TacMapData.SaveKey, TacMapData.SaveBytes(s_threats));
+                }
+            }
 
             // Also count live non-player entities inside loaded ruin sites (takes precedence over template estimate when loaded)
             var live = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -289,6 +412,8 @@ public static class LabProbe
                     s_hero = (bestName, bestPos);
                     var origin = s_terminalPos ?? bestPos;
                     s_operator = new OperatorSnapshot(bestName, bestSci, origin.X, origin.Z);
+                    s_operatorIsSkeleton = bestIsSkeleton;
+                    s_operatorTokens = bestTokens;
                 }
             }
         }
@@ -356,6 +481,7 @@ public static class LabProbe
         LabSite? site;
         double limit;
         string? termSite;
+        if (NetRules.SwitchedOff) return null;   // the row then says why
         lock (s_lock)
         {
             EnsureSaveLoaded();
@@ -394,11 +520,157 @@ public static class LabProbe
         });
     }
 
+    static readonly NarkoNetHub s_narkonet = new();
+    static readonly CatWireLedger s_catwire = new();
+    static readonly OutpostPlc s_plc = new();
+    static readonly NarkVfs s_vfs = new();
+
+    public static IEnumerable<Line> RunCatWire(OperatorAuth auth, IReadOnlyList<string> args)
+    {
+        lock (s_lock)
+        {
+            EnsureSaveLoaded();
+            return s_catwire.Run(
+                auth,
+                args,
+                getBalance: () => null,
+                executeTransfer: null,
+                onChanged: () => NarkSave.Current.Set(CatWireLedger.SaveKey, s_catwire.SaveBytes()),
+                onGurglerScam: (from, amt) =>
+                {
+                    s_mail.IngestRemote("PRINCE_GURGLER", from, $"GLURK! RECEIVED YOUR {amt}c WIRE! SEND 500 MORE FOR HARBOR TAX!");
+                    NarkSave.Current.Set(MailBox.SaveKey, s_mail.SaveBytes());
+                });
+        }
+    }
+
+    public static IEnumerable<Line> RunPlc(IReadOnlyList<string> args)
+    {
+        lock (s_lock)
+        {
+            EnsureSaveLoaded();
+            return s_plc.RunCommand(args, () => NarkSave.Current.Set(OutpostPlc.SaveKey, s_plc.SaveBytes()));
+        }
+    }
+
+    /// <summary>Evaluate Outpost Redstone (PLC) rules at ~1 Hz against live BaseControl alerts and in-game clock.</summary>
+    public static void TickPlc(double nowSec, Action<PlcAction, string> onFire)
+    {
+        var alerts = BaseControl.Alerts;
+        float? nearestM = null;
+        int total = 0;
+        for (int i = 0; i < alerts.Count; i++)
+        {
+            float m = alerts[i].Distance / 10f;
+            if (nearestM is null || m < nearestM.Value) nearestM = m;
+            total += alerts[i].Count;
+        }
+        lock (s_lock)
+        {
+            EnsureSaveLoaded();
+            s_plc.Evaluate(nowSec, s_gameHour, nearestM, total, onFire);
+        }
+    }
+
+    public static IEnumerable<Line> RunPwd() { lock (s_lock) { EnsureSaveLoaded(); return s_vfs.RunPwd(); } }
+    public static IEnumerable<Line> RunCd(IReadOnlyList<string> args) { lock (s_lock) { EnsureSaveLoaded(); return s_vfs.RunCd(args); } }
+    public static IEnumerable<Line> RunDir(IReadOnlyList<string> args) { lock (s_lock) { EnsureSaveLoaded(); return s_vfs.RunDir(args); } }
+    public static IEnumerable<Line> RunWrite(IReadOnlyList<string> args)
+    {
+        lock (s_lock) { EnsureSaveLoaded(); return s_vfs.RunWrite(args, () => NarkSave.Current.Set(NarkVfs.SaveKey, s_vfs.SaveBytes())); }
+    }
+    public static IEnumerable<Line> RunRm(IReadOnlyList<string> args)
+    {
+        lock (s_lock) { EnsureSaveLoaded(); return s_vfs.RunRm(args, () => NarkSave.Current.Set(NarkVfs.SaveKey, s_vfs.SaveBytes())); }
+    }
+    public static IEnumerable<Line> RunCat(OperatorAuth auth, string host, IReadOnlyList<string> args)
+    {
+        lock (s_lock)
+        {
+            EnsureSaveLoaded();
+            return s_vfs.RunCat(args, path => ReadVirtualFile(path, auth, host));
+        }
+    }
+
+    static string? ReadVirtualFile(string path, OperatorAuth auth, string host) => path.ToLowerInvariant() switch
+    {
+        "/etc/version"  => "NarkOS 0.7.0 (Narko-Tek Systems / Meitou)",
+        "/etc/hostname" => host,
+        "/etc/motd"     => "Narko-Tek BIOS v6.66 -- Salvaged Second Empire CRT OS",
+        "/var/log/plc.log" => s_plc.LogLines.Count == 0 ? "(no PLC events logged yet)" : string.Join("\n", s_plc.LogLines),
+        "/dev/auth"     => $"OPERATOR={auth.OperatorName}\nTIER={auth.Tier}\nSKELETON={auth.IsSkeleton}\nTOKENS={string.Join(",", auth.Tokens)}",
+        "/dev/gates"    => BaseControl.Gates.Count == 0
+            ? "(no player outpost gates detected)"
+            : string.Join("\n", BaseControl.Gates.Select((g, i) => $"#{i + 1} {g.Label}: {(g.Open ? "OPEN" : "CLOSED")} {(g.Locked ? "[LOCKED]" : "")}")),
+        "/dev/alerts"   => BaseControl.Alerts.Count == 0
+            ? "(perimeter clear)"
+            : string.Join("\n", BaseControl.Alerts.Select(a => $"{a.NodeName}: {a.Count} contacts {a.Bearing} @ {a.Distance / 10f:0}m")),
+        _ => null,
+    };
+
+    public static IEnumerable<Line> RunMail(OperatorAuth auth, IReadOnlyList<string> args)
+    {
+        lock (s_lock)
+        {
+            EnsureSaveLoaded();
+            Action<string, string, string>? sendRemote = NetLink.Remote
+                ? (to, from, body) => NarkOSMod.SendNarkoNet(1, to, from, body)
+                : null;
+            return s_mail.Run(
+                auth,
+                args,
+                () => NarkSave.Current.Set(MailBox.SaveKey, s_mail.SaveBytes()),
+                sendRemote);
+        }
+    }
+
+    public static IEnumerable<Line> RunNarkoNet(OperatorAuth auth, IReadOnlyList<string> args)
+    {
+        lock (s_lock)
+        {
+            Action<string, string, string>? sendRemote = NetLink.Remote
+                ? (ch, from, text) => NarkOSMod.SendNarkoNet(0, ch, from, text)
+                : null;
+            return s_narkonet.RunCommand(
+                auth,
+                args,
+                sendRemote,
+                isMultiplayer: NetLink.Remote || NetLink.Registered);
+        }
+    }
+
+    public static void TakeRemoteChat(NarkoChatLine[]? lines)
+    {
+        if (lines is null || lines.Length == 0) return;
+        lock (s_lock) s_narkonet.IngestRemote(lines);
+    }
+
+    public static NarkoChatLine[] SnapshotChat()
+    {
+        lock (s_lock) return [.. s_narkonet.AllLines];
+    }
+
+    public static void ServerIngestNarkoNet(NarkNetSend cmd)
+    {
+        lock (s_lock)
+        {
+            if (cmd.Kind == 0) s_narkonet.AddLocal(cmd.Target, cmd.From, cmd.Text);
+            else if (cmd.Kind == 1)
+            {
+                EnsureSaveLoaded();
+                s_mail.IngestRemote(cmd.From, cmd.Target, cmd.Text);
+                NarkSave.Current.Set(MailBox.SaveKey, s_mail.SaveBytes());
+            }
+        }
+    }
+
     static void EnsureSaveLoaded()
     {
         if (s_loadedFromSave) return;
         s_loadedFromSave = true;
         if (NarkSave.Current.Get(LabScanner.SaveKey) is { } bytes)
             s_scanner.LoadBytes(bytes);
+        if (NarkSave.Current.Get(MailBox.SaveKey) is { } mbytes)
+            s_mail.LoadBytes(mbytes);
     }
 }
